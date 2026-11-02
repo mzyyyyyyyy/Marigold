@@ -1,0 +1,18 @@
+base_config:
+- config/baseline_chmv2-lumi-nd-up8-h120.yaml
+
+wandb:
+  name: baseline_chmv2-lumi-nd-ps4-h120
+
+# baseline_chmv2-lumi-nd-up8-h120 fed the PlanetScope patch (3.75 m, the target
+# grid) instead of Landsat, upsampled 4x (~0.94 m/px): 15 m per token, 60x60 /
+# 120x120 tokens for 240 / 480 px patches (4x up8's token count; ps8-h120 used
+# 16x and had to train on 240 px crops). Everything else, including training on
+# the full 240 / 480 px patches, is the same as up8-h120.
+model:
+  input_source: ps
+  # input = input_scale x the target size (PS is already at target size)
+  input_scale: 4
+  # Evaluate the head's input-size layers only at the pixels the final resize
+  # to target size reads (identical outputs/gradients, less memory).
+  sampled_head: True

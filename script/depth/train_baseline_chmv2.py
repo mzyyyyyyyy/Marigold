@@ -716,7 +716,9 @@ if __name__ == "__main__":
                 loss_val = loss.item()
                 lr_cur = optimizer.param_groups[0]["lr"]
                 pbar.set_postfix(loss=f"{loss_val:.4f}", r2=f"{best_r2:.4f}")
-                logging.info(f"[step {step}] loss={loss_val:.5f} lr={lr_cur:.2e}")
+                mem = (f" peak_mem={torch.cuda.max_memory_allocated(device) / 2**30:.1f}GiB"
+                       if device.type == "cuda" else "")
+                logging.info(f"[step {step}] loss={loss_val:.5f} lr={lr_cur:.2e}{mem}")
                 log_dict = {"train/loss": loss_val, "lr": lr_cur}
                 if distill_w:
                     log_dict.update({"train/loss_gt": loss_gt.item(), "train/loss_kd": loss_kd.item()})
