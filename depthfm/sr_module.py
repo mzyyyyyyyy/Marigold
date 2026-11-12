@@ -1,9 +1,10 @@
-"""SR module: SwinIR wrapper for Landsat → pseudo-PlanetScope super-resolution."""
+"""SR module: SwinIR (default) or HAT wrapper for Landsat → pseudo-PlanetScope super-resolution."""
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from depthfm.swinir_arch import SwinIR
+from depthfm.hat_arch import HAT
 
 
 class SRModule(nn.Module):
@@ -30,6 +31,11 @@ class SRModule(nn.Module):
         mlp_ratio: float = 2.0,
         upsampler: str = "pixelshuffle",
         resi_connection: str = "1conv",
+        arch: str = "swinir",
+        compress_ratio: int = 3,
+        squeeze_factor: int = 30,
+        conv_scale: float = 0.01,
+        overlap_ratio: float = 0.5,
     ):
         super().__init__()
         depths = depths or [6, 6, 6, 6, 6, 6]
@@ -38,7 +44,7 @@ class SRModule(nn.Module):
         self.upscale = upscale
         self.out_chans = out_chans
 
-        self.swinir = SwinIR(
+        common = dict(
             upscale=upscale,
             in_chans=in_chans,
             img_size=img_size,
@@ -51,6 +57,16 @@ class SRModule(nn.Module):
             upsampler=upsampler,
             resi_connection=resi_connection,
         )
+        # The attribute stays named `swinir` for either arch, so existing
+        # checkpoints (sr_state keys "swinir.*") and eval scripts that load
+        # pretrained weights via `.swinir` keep working.
+        if arch == "swinir":
+            self.swinir = SwinIR(**common)
+        elif arch == "hat":
+            self.swinir = HAT(compress_ratio=compress_ratio, squeeze_factor=squeeze_factor,
+                              conv_scale=conv_scale, overlap_ratio=overlap_ratio, **common)
+        else:
+            raise ValueError(f"unknown SR arch {arch!r}")
 
     def forward(self, x: torch.Tensor, target_size: tuple = None) -> torch.Tensor:
         """
@@ -97,4 +113,9 @@ def build_sr_module(cfg_sr: dict) -> SRModule:
         mlp_ratio=float(cfg_sr.get("mlp_ratio", 2.0)),
         upsampler=cfg_sr.get("upsampler", "pixelshuffle"),
         resi_connection=cfg_sr.get("resi_connection", "1conv"),
+        arch=cfg_sr.get("arch", "swinir"),
+        compress_ratio=cfg_sr.get("compress_ratio", 3),
+        squeeze_factor=cfg_sr.get("squeeze_factor", 30),
+        conv_scale=float(cfg_sr.get("conv_scale", 0.01)),
+        overlap_ratio=float(cfg_sr.get("overlap_ratio", 0.5)),
     )
