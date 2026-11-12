@@ -68,7 +68,8 @@ class CHMv2Height(nn.Module):
 
     def __init__(self, model_id: str, mean: list, std: list, pretrained: bool = True,
                  freeze_backbone: bool = True, upsample_input: bool = False,
-                 out_in_scale_factor: int = 1, input_scale: int = 1, sampled_head: bool = False):
+                 out_in_scale_factor: int = 1, input_scale: int = 1, sampled_head: bool = False,
+                 unfreeze_last_n: int = 0, lora_rank: int = 0, lora_last_n: int = 0):
         super().__init__()
         if pretrained:
             self.model = AutoModelForDepthEstimation.from_pretrained(model_id, trust_remote_code=True)
@@ -108,6 +109,27 @@ class CHMv2Height(nn.Module):
                     f"{[n for n, _ in self.model.named_children()]}"
                 )
             backbone.requires_grad_(False)
+            # unfreeze_last_n > 0: the last n DINOv3 transformer layers and the
+            # output LayerNorm train again (capacity test). The backbone stays in
+            # eval mode: DINOv3 has drop_path 0 and no BatchNorm, so this only
+            # keeps any dropout off.
+            if unfreeze_last_n > 0:
+                layers = backbone.model.layer
+                assert unfreeze_last_n <= len(layers), (unfreeze_last_n, len(layers))
+                for blk in layers[len(layers) - unfreeze_last_n:]:
+                    blk.requires_grad_(True)
+                backbone.norm.requires_grad_(True)
+            # lora_rank > 0: LoRA (depthfm/lora.py) on the q/k/v/o and MLP
+            # up/down projections of the last lora_last_n DINOv3 layers (all
+            # when 0); base weights stay frozen, LoRA B is zero-initialized so
+            # the model starts identical to the frozen one.
+            self.n_lora_params = 0
+            if lora_rank > 0:
+                from depthfm.lora import apply_lora
+                layers = backbone.model.layer
+                n = lora_last_n or len(layers)
+                assert n <= len(layers), (n, len(layers))
+                self.n_lora_params = apply_lora(layers, lora_rank, n)
             self._backbone_ref = [backbone]  # list: avoids registering the backbone twice (duplicate state_dict keys)
             self._backbone_ref[0].eval()
 
@@ -117,8 +139,54 @@ class CHMv2Height(nn.Module):
             self._backbone_ref[0].eval()  # frozen encoder stays in eval mode
         return self
 
-    def forward(self, x01: torch.Tensor, target_size: tuple = None) -> torch.Tensor:
-        """x01: (B, C>=3, H, W) in [0, 1]. Returns (B, 1, *target_size) in metres."""
+    # ---- split forward (feature-space adapters, train_feat_adapter.py) ----
+    # tokens() is the backbone half of forward() and from_tokens() the head
+    # half; from_tokens(*tokens(x01, size), size) == forward(x01, size) for the
+    # default (non-sampled_head) path.
+    def tokens(self, x01: torch.Tensor, target_size: tuple = None, mean=None, std=None):
+        """Backbone half. mean/std (B-broadcastable (1,3,1,1) tensors) override
+        the module's normalization (e.g. Landsat vs PS stats through one net).
+        Returns (feature_maps, cls_tokens, meta): 4 tensors (B, C, h, w), 4
+        tensors (B, C), and meta = (H, W, pad_h, pad_w) for from_tokens()."""
+        assert not self.sampled_head, "tokens()/from_tokens() support the default path only"
+        mean = self.mean if mean is None else mean
+        std = self.std if std is None else std
+        x = (x01[:, :3] - mean) / std.clamp(min=1e-8)
+        if self.upsample_input and target_size is not None:
+            x = F.interpolate(x, size=tuple(s * self.input_scale for s in target_size),
+                              mode="bilinear", align_corners=False)
+        H, W = x.shape[-2:]
+        pad_h, pad_w = (-H) % self.PATCH, (-W) % self.PATCH
+        if pad_h or pad_w:
+            x = F.pad(x, (0, pad_w, 0, pad_h), mode="replicate")
+        bb = self.model.backbone(x)
+        return list(bb.feature_maps), list(bb.cls_tokens), (H, W, pad_h, pad_w)
+
+    def from_tokens(self, feature_maps, cls_tokens, meta, target_size: tuple = None) -> torch.Tensor:
+        """Head half: DPT neck + depth head on (possibly modified) backbone
+        tokens, then the same resizing as forward(). Returns (B, 1, *target_size)."""
+        H, W, pad_h, pad_w = meta
+        m = self.model
+        head_out = m.head(list(zip(feature_maps, cls_tokens)), (H + pad_h) // self.PATCH, (W + pad_w) // self.PATCH)
+        depth = m.features_to_depth(head_out)
+        if depth.dim() == 3:
+            depth = depth.unsqueeze(1)
+        if tuple(depth.shape[-2:]) != (H + pad_h, W + pad_w):
+            depth = F.interpolate(depth, size=(H + pad_h, W + pad_w), mode="bilinear", align_corners=False)
+        depth = depth[..., :H, :W]
+        if self.upsample_head is not None:
+            depth = self.upsample_head(depth)
+        target_size = tuple(target_size) if target_size is not None else tuple(depth.shape[-2:])
+        if tuple(depth.shape[-2:]) != target_size:
+            depth = F.interpolate(depth, size=target_size, mode="bilinear", align_corners=False)
+        return depth
+
+    def forward(self, x01: torch.Tensor = None, target_size: tuple = None, tokens=None) -> torch.Tensor:
+        """x01: (B, C>=3, H, W) in [0, 1]. Returns (B, 1, *target_size) in metres.
+        tokens=(feature_maps, cls_tokens, meta): run only the head half (so a
+        DDP-wrapped model can train its neck/head on adapted tokens)."""
+        if tokens is not None:
+            return self.from_tokens(*tokens, target_size=target_size)
         x = (x01[:, :3] - self.mean) / self.std.clamp(min=1e-8)
         if self.upsample_input and target_size is not None:
             x = F.interpolate(x, size=tuple(s * self.input_scale for s in target_size),

@@ -1,0 +1,167 @@
+# feat_adapter-lumi-nd-noPS: control for feat_adapter-lumi-nd. Same adapter and
+# task network, but no PS anywhere (adapter_loss.use_ps False): adapter and
+# neck/head trained jointly by the task loss. Strategy 2 minus this = the effect
+# of the PS distillation, beyond the capacity the adapter adds.
+#
+base_config:
+- config/logging.yaml
+
+wandb:
+  project: marigold
+  name: feat_adapter-lumi-nd-noPS
+
+# baseline_sr4ir-lumi-nd-cqmix: baseline_sr4ir-lumi-nd plus CQMix (SR4IR paper):
+# phase 2 trains the task network on a 4x4 grid mix of real PS and SR cells,
+# so the neck also sees real PS (the TDP target). Tests whether the pseudo-PS
+# colour drift comes from the TDP target moving with the SR.
+#
+# baseline_sr4ir-lumi-nd: SR4IR (sr_finer: baseline_sr4ir_reg.yaml) on the
+# leak-free split, as a controlled variant of baseline_swt-lumi-nd: this file
+# is baseline_swt-lumi-nd.yaml (sr_finer_lumi, b473c8c) with ONLY the SR
+# training scheme changed (sr_loss / trainer.warmup_sr_steps below; script
+# train_baseline_sr4ir_reg.py): alternate SR / regression steps, TDP on CHMv2's
+# DPT fusion features, no task-loss gradient into the SR. Task network stays
+# CHMv2 (frozen DINOv3, neck + head trained), not SR4IR's original DAv2.
+#
+# Original header of baseline_swt-lumi-nd.yaml:
+# baseline_swt-lumi-nd: baseline_swt-lumi on the leak-free spatial train/val/test
+# split (built on finer_lumi_nd by script/depth/make_spatial_split.py; same pkls
+# as baseline_chmv2-lumi-nd / fm_refiner-R-lumi-5-nd / sr_fm_refiner_v12-lumi-nd).
+# Everything else is identical. There is no separate coarse model here (CHMv2 is
+# initialised from the pretrained snapshot, not from baseline_chmv2). Number to
+# report = test_final/* (test_metrics.json).
+#
+# Multi-GPU (LUMI) port of baseline_swt_reg.yaml (sr_finer branch). Same
+# dataset / patch split / model / losses; paths moved to /flash, and the batch
+# size / LRs rescaled for 64 GPUs (see dataloader: and optimizer: below).
+
+# Dataset config – same input_dir/output_dir/patch_coord as sr_fm_refiner_v5*-lumi
+# so this baseline trains/validates on the exact same patches. 3-band (p50)
+# input, matching the current SR experiments.
+dataset:
+  input_dir: "/flash/project_465002934/data/Landsat/eur_test2/2019"
+  input_dir_hr: "/flash/project_465002934/data/EUR_crop_area_test2_ResizeMultimodal"
+  output_dir: "/flash/project_465002934/dataset/CHM_EUR_3m_area_test2_ls"
+
+  file_type_input: "jp2"
+  file_type_output: "tif"
+  target_name: "canopy_height_"
+  year: 2019
+
+  selected_bands: [0, 1, 2]
+  selected_percentile: ["p50"]
+  selected_bands_hr: [2, 1, 0]
+
+  use_input_minmax: True
+  use_input_norm: False
+  input_stats_file: "/flash/project_465002934/dataset/CHM_EUR_marigold/LS_test2_statistics.json"
+
+  use_input_hr_minmax: True
+  use_input_hr_norm: False
+  input_hr_stats_file: "/flash/project_465002934/dataset/CHM_EUR_marigold/PS_test2_statistics.json"
+
+  # net_reg predicts raw canopy height (meters) directly, matching
+  # SR4IR/base1_v1.yaml (normalize_target=False, minmax_target=False).
+  use_target_minmax: False
+  use_target_norm: False
+  target_stats_file: "/flash/project_465002934/dataset/CHM_EUR_marigold/EUR_CHM_test_statistics.json"
+
+  scale_input_to_neg1_1: True
+  scale_input_hr_to_neg1_1: True
+  scale_target_to_neg1_1: False
+
+  patch_sizes: [240, 480]
+  num_patches_per_tile: 300000
+
+  target_range_edges: [0, 5, 10, 15, 20, 25, 30]
+  num_patches_per_target_range: 500
+
+  tile_emphasis: []
+  min_valid_ratio: 0.1
+  # Spatial split: whole block_size x block_size blocks (output px) per tile go
+  # to train/val/test; patches lie inside a block shrunk by block_margin px.
+  # train = random crops of the old pool; val/test = non-overlapping eval_patch
+  # grids (natural height distribution). Parameters below are those the pkls
+  # were built with (pool_coord_path is only read by make_spatial_split.py).
+  train_split: 0.6
+  val_split: 0.2
+  test_split: 0.2
+  split_seed: 42
+  block_size: 3000
+  block_margin: 120
+  eval_patch: 480
+
+  workers: 6
+  pool_coord_path: "/flash/project_465002934/dataset/CHM_EUR_marigold/train_patch_coord_marigold/save_20260609_resolved.pkl"
+  patch_coord_path: "/flash/project_465002934/dataset/CHM_EUR_marigold/train_patch_coord_marigold/split_spatial_v1_train.pkl"
+  val_coord_path: "/flash/project_465002934/dataset/CHM_EUR_marigold/train_patch_coord_marigold/split_spatial_v1_val.pkl"
+  test_coord_path: "/flash/project_465002934/dataset/CHM_EUR_marigold/train_patch_coord_marigold/split_spatial_v1_test.pkl"
+
+  correlation_cleaning: False
+  unit_scale_ratio: 1
+
+
+# Model paths
+model:
+  chmv2_model_id: "/flash/project_465002934/model/models--facebook--dinov3-vitl16-chmv2-dpt-head/snapshots/37130c851a3cf6720f974490707059f5edaeed4e"
+  pretrained: True
+  freeze_backbone: True    # DINOv3 stays frozen (strategy 2)
+
+
+# Feature-space adapter (depthfm/feat_adapter.py): one residual conv block per
+# DPT tap (DINOv3 layers 6/12/18/24), 1024 -> 256 -> 1024, zero-initialized last
+# layers (identity at init, i.e. starts as up4-h1); ~7M params.
+adapter:
+  n_taps: 4
+  dim: 1024
+  hidden: 256
+
+
+adapter_loss:
+  use_ps: False   # notdp control: no PS anywhere; adapter + neck/head trained jointly by Huber(., GT)
+  feat_weight: 1.0     # normalized L1(A(f_L), f_PS) on the 4 DPT taps, patch maps + cls (~ SR4IR l_pix)
+  tdp_weight: 1.0      # normalized TDP on the 4 DPT fusion layers (as baseline_sr4ir-lumi-nd-cqmix)
+  cqmix_grid: 4        # CQMix on the token grid (4x4 cells, each real PS w.p. 0.5)
+  p_cqmix: 1.0
+
+
+# As baseline_sr4ir-lumi-nd-cqmix: the front-end module (SR there, adapter
+# here) at 2e-4, neck/head at the CHMv2-head values.
+optimizer:
+  lr_ad: 2.0e-04
+  weight_decay_ad: 0.0
+  lr_reg: 4.0e-04
+  weight_decay_reg: 3.0e-04
+
+
+lr_scheduler:
+  eta_min_ad: 1.0e-07
+  eta_min_reg: 1.0e-07
+
+
+dataloader:
+  effective_batch_size: 2
+  max_train_batch_size: 2
+  seed: 2024
+  cudnn_deterministic: False
+
+
+trainer:
+  log_period: 10
+  save_period: 1000
+  validation_period: 1000
+  huber_delta: 1.0
+  target_vis_vmax: 30.0
+  # TDP from 3% of training (93 of 3125 real steps), as SR4IR / baseline_sr4ir-lumi-nd-cqmix
+  warmup_tdp_steps: 1500
+
+
+max_epoch: 1000
+max_iter: 50000
+
+
+eval:
+  eval_metrics:
+  - r2
+  - mae
+  - rmse

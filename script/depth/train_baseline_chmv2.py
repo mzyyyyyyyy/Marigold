@@ -584,8 +584,30 @@ if __name__ == "__main__":
         out_in_scale_factor=cfg.model.get("out_in_scale_factor", 1),
         input_scale=cfg.model.get("input_scale", 1),
         sampled_head=cfg.model.get("sampled_head", False),
+        unfreeze_last_n=cfg.model.get("unfreeze_last_n", 0),
+        lora_rank=int(cfg.model.get("lora_rank", 0)),
+        lora_last_n=int(cfg.model.get("lora_last_n", 0)),
     ).to(device)
     model.train()
+    if getattr(model, "n_lora_params", 0):
+        # LoRA B is zero at init: the model must equal the frozen one (up to
+        # ~1e-8 GPU kernel nondeterminism). NB: LoRA params live under
+        # .backbone., so they go to the backbone param group below (lr x
+        # optimizer.backbone_lr_mult, default 0.1); set backbone_lr_mult 1.0
+        # to train them at the head LR (as train_baseline_sr4ir_reg.py does).
+        from depthfm.lora import set_lora_enabled
+        with torch.no_grad():
+            _x = torch.rand(1, 3, 240, 240, device=device)
+            _ts = (240 * cfg.model.get("out_in_scale_factor", 1),) * 2
+            _on = model(_x, target_size=_ts)
+            set_lora_enabled(model, False)
+            _off = model(_x, target_size=_ts)
+            set_lora_enabled(model, True)
+        _d = (_on - _off).abs().max().item()
+        assert _d < 1e-5, f"LoRA at init changes the output by {_d}"
+        if is_main_process:
+            logging.info(f"LoRA: rank {cfg.model.lora_rank}, last {cfg.model.get('lora_last_n', 0) or 'all'} "
+                         f"layers, {model.n_lora_params / 1e6:.2f}M params; init check max |diff| = {_d}")
     # DDP with find_unused_parameters=False raises if any trainable param gets
     # no gradient. Find such params with a dummy backward (the graph is static,
     # so this is identical on every rank) and freeze them: they cannot affect
@@ -601,8 +623,10 @@ if __name__ == "__main__":
     if is_main_process:
         n_train = sum(p.numel() for p in trainable_params)
         n_all = sum(p.numel() for p in model_raw.parameters())
+        n_bb = sum(p.numel() for n, p in model_raw.named_parameters() if p.requires_grad and ".backbone." in f".{n}")
         logging.info(f"Trainable params: {n_train / 1e6:.1f}M / {n_all / 1e6:.1f}M "
-                     f"(freeze_backbone={cfg.model.get('freeze_backbone', True)})")
+                     f"(freeze_backbone={cfg.model.get('freeze_backbone', True)}, "
+                     f"unfreeze_last_n={cfg.model.get('unfreeze_last_n', 0)}: {n_bb / 1e6:.1f}M backbone)")
     if is_distributed:
         ddp_ids = [device.index] if device.type == "cuda" else None
         model = DDP(model_raw, device_ids=ddp_ids,
@@ -633,9 +657,19 @@ if __name__ == "__main__":
     target_vmax = float(cfg.trainer.get("target_vis_vmax", 30.0))
 
     # ---- Optimizer ----
-    optimizer = torch.optim.AdamW(
-        trainable_params, lr=cfg.optimizer.lr, weight_decay=cfg.optimizer.weight_decay
-    )
+    # Unfrozen backbone layers (model.unfreeze_last_n) get lr x
+    # optimizer.backbone_lr_mult in a second param group; the head group stays
+    # first, so param_groups[0]["lr"] (logged) is the head LR as before.
+    bb_params = [p for n, p in model_raw.named_parameters() if p.requires_grad and ".backbone." in f".{n}"]
+    bb_ids = {id(p) for p in bb_params}
+    head_params = [p for p in trainable_params if id(p) not in bb_ids]
+    groups = [{"params": head_params}]
+    if bb_params:
+        bb_lr = cfg.optimizer.lr * float(cfg.optimizer.get("backbone_lr_mult", 0.1))
+        groups.append({"params": bb_params, "lr": bb_lr})
+        if is_main_process:
+            logging.info(f"Backbone param group: {sum(p.numel() for p in bb_params) / 1e6:.1f}M params, lr {bb_lr:.2e}")
+    optimizer = torch.optim.AdamW(groups, lr=cfg.optimizer.lr, weight_decay=cfg.optimizer.weight_decay)
 
     lr_scheduler = None
     if cfg.get("lr_scheduler") is not None:

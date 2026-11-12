@@ -79,7 +79,8 @@ OUTPUT_DIR=/flash/project_465002934/Marigold_output
 # passed here) so the retry loop below can clear it before each retry.
 JOB_NAME=$(basename "$CONFIG" .yaml)
 RUN_DIR="$OUTPUT_DIR/$JOB_NAME"
-export BIND SIF SCRIPT CONFIG OUTPUT_DIR OVERLAY
+EXTRA=${EXTRA:-}   # extra script args, e.g. "--no_wandb" for a smoke test
+export BIND SIF SCRIPT CONFIG OUTPUT_DIR OVERLAY EXTRA
 
 # Turn on RCCL/NCCL's own debug logging (one file per rank, since many ranks
 # interleaved on one stderr is unreadable) so that a multi-node collective
@@ -122,7 +123,7 @@ for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
     # debug from Python tracebacks + NCCL_DEBUG logs instead.
     ulimit -c 0
     export NCCL_DEBUG_FILE="$NCCL_DEBUG_ROOT/rank_${SLURM_PROCID}_resubmit${RESUBMIT_COUNT}_attempt${ATTEMPT}.log"
-    singularity exec $BIND --env PYTHONPATH=$OVERLAY $SIF python -u $SCRIPT --config $CONFIG --output_dir $OUTPUT_DIR
+    singularity exec $BIND --env PYTHONPATH=$OVERLAY $SIF python -u $SCRIPT --config $CONFIG --output_dir $OUTPUT_DIR $EXTRA
   '
   status=$?
   if [ "$status" -eq 0 ]; then
