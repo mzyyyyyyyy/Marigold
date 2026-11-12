@@ -35,7 +35,7 @@ BIND="--bind /var/spool/slurmd,/opt/cray,/usr/lib64/libcxi.so.1,/usr/lib64/libja
       --bind /flash/project_465002934:/flash/project_465002934"
 SIF=/flash/project_465002934/env/marigold_env.sif
 OVERLAY=/flash/project_465002934/env/py_overlay_tf517   # transformers 5.17 (CHMv2)
-SCRIPT=/users/mazhanyu/Projects/Marigold/script/depth/eval_detail_metrics_nd.py
+SCRIPT=${SCRIPT:-/users/mazhanyu/Projects/Marigold/script/depth/eval_detail_metrics_nd.py}
 export BIND SIF SCRIPT OVERLAY EXTRA
 
 srun bash -c '

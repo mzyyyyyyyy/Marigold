@@ -1,0 +1,31 @@
+base_config:
+- config/fm_refiner-R-lumi-5-nd-up8.yaml
+
+wandb:
+  name: fm_refiner-R-lumi-5-nd-up8-bridge
+
+# Detail-only variant of run A (fm_refiner-R-lumi-5-nd-up8): how much fine
+# structure does the refiner generate, accuracy aside. Same coarse model mu
+# (baseline_chmv2-lumi-nd-up8-h120), Landsat-only ControlNet, data, optimizer
+# and schedule; three changes:
+#   1. bridge noise instead of run A's InDI noise: gamma(t) = 0.5*t*(1-t), zero
+#      at both ends and largest at t=0.5 (sr_finer_lumi's v5 runs), sampled with
+#      FMRefiner.refine()'s bridge SDE (fresh noise at every step);
+#   2. target GT' = mu + P_HF(GT - mu) with 4x4 px (15 m) blocks: the refiner
+#      only learns the detail inside each 15 m block, whose means stay mu's;
+#   3. validation/test project every prediction the same way, so its 15 m block
+#      means equal mu's.
+# The final test uses the last weights (best.pth is picked by val R2, which
+# favours smooth outputs), 50 steps, one draw.
+trainer:
+  noise_sigma: 0.0
+  sample_sigma: 0.0
+  bridge_sigma: 0.5
+  hf_block: 4
+
+validation:
+  n_steps: 4
+  ensemble_size: 1
+  final_n_steps: 50
+  final_ensemble_size: 1
+  final_ckpt: last

@@ -144,6 +144,7 @@ def _load_refiner(run_dir, ck_name, device):
         velocity_parameterization=t.get("velocity_parameterization", "fixed"),
         noise_sigma=t.get("noise_sigma", 0.0), sample_sigma=t.get("sample_sigma", None),
         sample_noise_mode=t.get("sample_noise_mode", "sde"),
+        bridge_sigma=t.get("bridge_sigma", 0.0),
         unet_init=cfg.model.get("unet_init", "pretrained"),
         unet_config=(OmegaConf.to_container(cfg.model.unet_config, resolve=True)
                      if cfg.model.get("unet_config") is not None else None),

@@ -26,6 +26,12 @@ Training (Flow Matching):
   bridge_noise for the analogous — and previously buggy, since-fixed —
   correction term for its symmetric t(1-t) schedule).
 
+  Optional bridge noise instead (bridge_sigma > 0, sr_finer_lumi's v5 schedule):
+    gamma(t) = bridge_sigma*t*(1-t)   (zero at both ends, largest at t=0.5)
+    z_t  = (1-t)*z_coarse + t*z_gt + gamma(t)*eps
+    v_target = (z_gt - z_coarse) + gamma'(t)*eps
+  sampled with the bridge SDE in refine() (fresh noise at every step).
+
 Inference (Euler integration, 1-4 steps):
   z_0 = z_coarse
   v = model(z_0, t=0, null_ps)
@@ -75,6 +81,7 @@ class FMRefiner(nn.Module):
         noise_sigma: float = 0.0,
         sample_sigma: Optional[float] = None,
         sample_noise_mode: str = "sde",
+        bridge_sigma: float = 0.0,
     ):
         super().__init__()
         self.vae = vae
@@ -112,6 +119,14 @@ class FMRefiner(nn.Module):
                 "velocity_parameterization='fixed' — the InDI-target v_target "
                 "correction for noise has not been derived for 'indi'."
             )
+        # Bridge noise (sr_finer_lumi's v5 runs): gamma(t) = bridge_sigma*t*(1-t), zero
+        # at both ends and largest at t=0.5; sampled with refine()'s bridge SDE, so it
+        # replaces (not adds to) the InDI noise above.
+        self.bridge_sigma = bridge_sigma
+        if bridge_sigma > 0.0 and (self.noise_sigma > 0.0 or self.sample_sigma > 0.0
+                                   or velocity_parameterization != "fixed"):
+            raise ValueError("bridge_sigma > 0 needs noise_sigma = sample_sigma = 0 and "
+                             "velocity_parameterization='fixed'")
 
         # Fixed empty text embedding (not a parameter)
         self.register_buffer("empty_text_embed", empty_text_embed)
@@ -211,6 +226,13 @@ class FMRefiner(nn.Module):
             noise_scale = (1.0 - t4) * self.noise_sigma   # h(t): 0 at t=1 (z_gt), max at t=0 (z_coarse)
             z_t = z_t + noise_scale * eps
             v_target = v_target - self.noise_sigma * eps  # h'(t)*eps correction, h'(t) = -noise_sigma (constant)
+
+        # Bridge noise: z_t gets gamma(t)*eps, v_target the matching gamma'(t)*eps
+        # (without it the target ignores eps and the learned field is eps-averaged).
+        if self.bridge_sigma > 0.0:
+            eps = torch.randn_like(z_coarse)
+            z_t = z_t + self.bridge_sigma * t4 * (1.0 - t4) * eps
+            v_target = v_target + self.bridge_sigma * (1.0 - 2.0 * t4) * eps
 
         # Scale t to [0, 999] for UNet timestep embedding
         t_int = (t * 999).long()
@@ -366,6 +388,31 @@ class FMRefiner(nn.Module):
         else:
             control_input = None
 
+        if self.bridge_sigma > 0.0:
+            # Bridge SDE (z_coarse at t=0 carries no noise, so all randomness is injected
+            # on the way). Each step estimates z1 from v = z1 - z_coarse + gamma'(t)*eps,
+            # then rebuilds z on the training path at the next t with fresh noise. eps:
+            # for t >= 0.5, solved from z = (1-t) z_coarse + t z1 + gamma(t) eps (an error
+            # in v moves z1 by (1-t)/t of it; the solve blows up as t -> 0); for t < 0.5,
+            # the noise xi this z was built with (errors carry over with factor
+            # (1-2t)/(1-t), which blows up as t -> 1).
+            s = self.bridge_sigma
+            z_c, xi = z, torch.zeros_like(z)
+            for i in range(n_steps):
+                t_val, t_next = i / n_steps, (i + 1) / n_steps
+                v = self._vel(z, t_val, control_input, text_emb)
+                if t_val >= 0.5:
+                    eps = (z - (1.0 - t_val) * z_c - t_val * (v + z_c)) / (s * t_val ** 2)
+                else:
+                    eps = xi
+                z1 = v + z_c - s * (1.0 - 2.0 * t_val) * eps
+                if i == n_steps - 1:
+                    z = z1
+                else:
+                    xi = torch.randn_like(z)
+                    z = (1.0 - t_next) * z_c + t_next * z1 + s * t_next * (1.0 - t_next) * xi
+            return self.decode(z)
+
         if self.velocity_parameterization == "indi":
             if method != "euler":
                 raise NotImplementedError(
@@ -424,6 +471,7 @@ def build_fm_refiner(
     noise_sigma: float = 0.0,
     sample_sigma: Optional[float] = None,
     sample_noise_mode: str = "sde",
+    bridge_sigma: float = 0.0,
     unet_init: str = "pretrained",
     unet_config: Optional[dict] = None,
     device: str = "cuda",
@@ -447,6 +495,8 @@ def build_fm_refiner(
         sample_noise_mode: "sde" (default; noise injected every step, bridge_noise-style)
             or "init_only" (RFMSR-style; noise injected once before integration starts,
             then a pure deterministic ODE) — see refine()/module docstring.
+        bridge_sigma: bridge noise gamma(t) = bridge_sigma*t*(1-t) (training) and the
+            matching bridge SDE in refine(); needs noise_sigma = sample_sigma = 0.
         unet_init: "pretrained" (default; SD2.1 UNet weights) or "scratch" (same SD2.1
             config, randomly initialized, with unet_config overrides applied). The VAE
             and text encoder are always loaded from sd_pretrained_path. ControlNet is
@@ -512,6 +562,7 @@ def build_fm_refiner(
         noise_sigma=noise_sigma,
         sample_sigma=sample_sigma,
         sample_noise_mode=sample_noise_mode,
+        bridge_sigma=bridge_sigma,
     )
     model.controlnet_cond_mode = controlnet_cond_mode
     return model

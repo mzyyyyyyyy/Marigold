@@ -1,0 +1,13 @@
+base_config:
+- config/fm_refiner-R-lumi-5-nd-up8-bridge.yaml
+
+wandb:
+  name: fm_refiner-R-lumi-5-nd-up8-bridge-gt
+
+# fm_refiner-R-lumi-5-nd-up8-bridge trained on GT itself instead of GT' = mu +
+# P_HF(GT - mu): GT' has artificial steps along the 4x4 px block edges wherever mu
+# and GT disagree, which the bridge run reproduced as stripe/grid artifacts.
+# hf_block 0 also drops the block projection of validation/test predictions.
+# Bridge noise, sampler and final test (last weights, 50 steps, one draw) unchanged.
+trainer:
+  hf_block: 0

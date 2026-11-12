@@ -213,6 +213,7 @@ def validate(
     is_distributed: bool = False,
     num_workers: int = 0,
     range_edges=None,              # if set, metrics also include per-height-range entries
+    hf_block: int = 0,             # if > 0, project each prediction onto the coarse's hf_block block means
 ) -> tuple:
     """
     Runs validation in parallel across all ranks: every rank forwards its own
@@ -285,6 +286,9 @@ def validate(
             for _ in range(ensemble_size)
         ]
         h_fine = torch.stack(h_fine_draws, dim=0).mean(dim=0)
+        if hf_block:
+            # coarse scales (block means) from the coarse model, detail from the refiner
+            h_fine = h_coarse + _p_hf(h_fine - h_coarse, hf_block)
 
         pred_m = _denormalize_target(h_fine, target_stats)
         gt_m = _denormalize_target(targets, target_stats)
@@ -341,6 +345,12 @@ def _run_coarse(coarse_model, landsat_01: torch.Tensor, target_size: tuple) -> t
         with torch.no_grad():
             return coarse_model(landsat_01, target_size=target_size)
     return run_dav2(coarse_model, landsat_01, target_size=target_size)
+
+
+def _p_hf(x: torch.Tensor, block: int) -> torch.Tensor:
+    """x minus its block x block means: zero mean in every block (H, W divisible by block).
+    coarse + _p_hf(h - coarse, block) has coarse's block means and h's detail inside them."""
+    return x - F.interpolate(F.avg_pool2d(x, block), scale_factor=block, mode="nearest")
 
 
 def _normalize_coarse(h_coarse: torch.Tensor, target_stats: dict) -> torch.Tensor:
@@ -751,6 +761,7 @@ if __name__ == "__main__":
         noise_sigma=cfg.trainer.get("noise_sigma", 0.0),
         sample_sigma=cfg.trainer.get("sample_sigma", None),
         sample_noise_mode=cfg.trainer.get("sample_noise_mode", "sde"),
+        bridge_sigma=cfg.trainer.get("bridge_sigma", 0.0),
         unet_init=cfg.model.get("unet_init", "pretrained"),
         unet_config=(OmegaConf.to_container(cfg.model.unet_config, resolve=True)
                      if cfg.model.get("unet_config") is not None else None),
@@ -783,6 +794,7 @@ if __name__ == "__main__":
 
     # Load target stats for coarse normalization (same p1/p99 as dataloader)
     target_stats = _load_target_stats(cfg_data.target_stats_file, cfg_data.year)
+    hf_block = int(cfg.trainer.get("hf_block", 0))
 
     # ---- DDP wrapping ----
     unet_raw       = fm_refiner.unet
@@ -877,6 +889,9 @@ if __name__ == "__main__":
                 landsat_for_dav2 = (landsat + 1.0) / 2.0
                 h_coarse = _run_coarse(dav2_model, landsat_for_dav2, target_size=(H_hr, W_hr))
                 h_coarse = _normalize_coarse(h_coarse, target_stats)
+                # trainer.hf_block: learn only the detail inside hf_block blocks, i.e.
+                # target GT' = coarse + P_HF(GT - coarse) (validate() projects the same way)
+                h_target = h_coarse + _p_hf(targets - h_coarse, hf_block) if hf_block else targets
 
             # Only the final micro-batch of a window should let DDP all-reduce
             # gradients; earlier ones accumulate locally (see _maybe_no_sync).
@@ -895,7 +910,7 @@ if __name__ == "__main__":
                     landsat_lr=landsat_hr,  # ControlNet sees HR-resolution Landsat
                     ps_hr=inputs_hr,
                     h_coarse=h_coarse,
-                    h_gt=targets,
+                    h_gt=h_target,
                 )
                 (loss / accumulation_steps).backward()
 
@@ -945,6 +960,7 @@ if __name__ == "__main__":
                     sampling_fn=cfg.validation.get("sampling_fn", "uniform"),
                     ensemble_size=cfg.validation.get("ensemble_size", 1),
                     global_rank=global_rank, world_size=world_size, is_distributed=is_distributed,
+                    hf_block=hf_block,
                 )
                 # Deterministic given val_offset/val_subset_size/len(val_dataset),
                 # which are identical on every rank — safe to update everywhere.
@@ -982,11 +998,16 @@ if __name__ == "__main__":
 
     pbar.close()
 
+    # validation.final_ckpt: "best" (default) tests best.pth, picked by val R2 (which
+    # favours smooth outputs); "last" tests the weights training ended with.
     # Every rank must load the same best checkpoint (not just rank0) since the
     # sharded validate() call below combines predictions across ranks —
     # mixing a stale-weight rank into that would corrupt the aggregate metric.
     best_ckpt_path = os.path.join(out_dir_ckpt, "best.pth")
-    if os.path.exists(best_ckpt_path):
+    if cfg.validation.get("final_ckpt", "best") == "last":
+        if is_main_process:
+            logging.info(f"Using the last weights (step {step}) for the final test evaluation")
+    elif os.path.exists(best_ckpt_path):
         load_checkpoint(fm_refiner, optimizer, lr_scheduler, best_ckpt_path)
         if is_main_process:
             logging.info(f"Loaded best checkpoint from {best_ckpt_path} for the final test evaluation")
@@ -1010,6 +1031,7 @@ if __name__ == "__main__":
             global_rank=global_rank, world_size=world_size, is_distributed=is_distributed,
             # num_workers=0: no fork after this process has read rasters (see train_loader).
             range_edges=range_edges,
+            hf_block=hf_block,
         )
         if is_main_process:
             logging.info(f"Final TEST metrics: {test_metrics}")
