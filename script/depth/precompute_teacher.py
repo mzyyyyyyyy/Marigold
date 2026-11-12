@@ -71,6 +71,8 @@ if __name__ == "__main__":
     ap.add_argument("--out_dir", default=None, help="default: <teacher_run>/teacher_targets")
     ap.add_argument("--splits", nargs="+", default=["train", "val"], help="targets are saved for train only")
     ap.add_argument("--limit", type=int, default=0, help="debug: only the first N patches per split")
+    ap.add_argument("--save_preds", action="store_true",
+                    help="also save the predictions of non-train splits (as for train)")
     ap.add_argument("--no_clamp", action="store_true",
                     help="score the raw predictions (as the training script's test does), not clamped to [0, 50]")
     args = ap.parse_args()
@@ -117,7 +119,8 @@ if __name__ == "__main__":
         loader = DataLoader(Subset(ds, local_idx), batch_size=1, shuffle=False,
                             num_workers=d.workers, pin_memory=True)
         save_dir = os.path.join(out_dir, split)
-        if split == "train":
+        save = split == "train" or args.save_preds
+        if save:
             os.makedirs(save_dir, exist_ok=True)
         acc = torch.zeros(8, dtype=torch.float64, device=device)  # n, sum_gt, sum_gt2, sum_sq, sum_abs, n_patches, n_neg, n_over
         with torch.no_grad():
@@ -126,7 +129,7 @@ if __name__ == "__main__":
                 inputs_lr, inputs_hr, targets = inputs_lr.to(device), inputs_hr.to(device), targets.to(device)
                 raw = teacher(_model_input(inputs_lr, inputs_hr, source, n_ls), target_size=tuple(targets.shape[-2:]))
                 pred = raw if args.no_clamp else raw.clamp(0.0, 50.0)
-                if split == "train":
+                if save:
                     np.save(os.path.join(save_dir, LazyPatchDataset.patch_key(coords[i]) + ".npy"),
                             pred[0, 0].cpu().numpy().astype(np.float16))
                 g, e = targets.double(), (pred - targets).double()
