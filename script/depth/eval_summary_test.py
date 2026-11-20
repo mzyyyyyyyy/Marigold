@@ -32,6 +32,12 @@ All pixels are scored; GT 0 m is valid ground. Metrics (pixel-pooled unless note
              B = 4 (15 m), 8 (30 m): coarse R2 on LP_B, detail on x - LP_B
 
 Outputs: metrics/summary_metrics.{json,md}, metrics/per_patch.csv
+
+--runs A B ...: evaluate only these CHMv2 baseline runs (best.pth; Landsat or
+PS input from each run's model.input_source) on the test split and targets of
+A's config.yaml, e.g. the nd2 split:
+  sbatch --nodes=1 --export=ALL,EXTRA="--runs baseline_chmv2-lumi-nd2-up8-h120-ub12 \
+      --out_dir /flash/project_465002934/Marigold_output/_summary_test_nd2" script/depth/eval_summary_test.sh
 """
 
 import argparse
@@ -111,8 +117,12 @@ def load_sr4ir(run_dir, device):
     return sr.eval(), reg.eval()
 
 
-def load_models(run_root, device, log):
-    run = lambda n: os.path.join(run_root, n)
+def load_models(args, device, log):
+    run = lambda n: os.path.join(args.run_root, n)
+    if args.runs:  # --runs: only these CHMv2 baselines (best.pth)
+        models = {m: load_baseline(run(m), device) for m in args.runs}
+        log(f"loaded {args.runs}")
+        return models
     fm, cfg_b, step = _load_refiner(run(RUN_BRIDGE), "latest.pth", device)
     up8_ckpt = os.path.join(run(RUN_UP8), "checkpoint", "best.pth")
     assert cfg_b.model.chmv2_ckpt_path == up8_ckpt, f"bridge-gt's coarse model is {cfg_b.model.chmv2_ckpt_path}"
@@ -194,7 +204,7 @@ def run_infer(args, methods, cfg_d, ds, coords, local_idx, device, log, tiles):
     if not todo:
         return
 
-    M = load_models(args.run_root, device, log)
+    M = load_models(args, device, log)
     target_stats = _load_target_stats(cfg_d.target_stats_file, cfg_d.year)
     n_ls = len(cfg_d.selected_bands)
     loader = DataLoader(Subset(ds, todo), batch_size=1, shuffle=False, num_workers=0)
@@ -211,6 +221,10 @@ def run_infer(args, methods, cfg_d, ds, coords, local_idx, device, log, tiles):
         todo_m, _ = missing(i)
         preds = {}
 
+        if args.runs:
+            for m in todo_m:
+                preds[m] = M[m](_model_input(inputs_lr, inputs_hr, args.input_source[m], n_ls), target_size=size)
+            todo_m = []  # the fixed method set below is not loaded
         if RUN_PS in todo_m:
             preds[RUN_PS] = M["ps"](_model_input(inputs_lr, inputs_hr, "ps", n_ls), target_size=size)
         if RUN_UB12 in todo_m:
@@ -507,11 +521,15 @@ def run_metrics(args, methods, labels, cfg_d, coords, local_idx, device, log, is
     args.n_patches = len(rows)
     out = os.path.join(args.out_dir, "metrics")
     os.makedirs(out, exist_ok=True)
-    meta = {"split": "test (split_spatial_v1_test.pkl)", "n_patches": len(rows), "px_m": PX_M,
-            "predictions": "raw metres, not clipped", "bridge_ckpt": "latest.pth (step 3100)",
-            "bridge_steps": args.bridge_steps, "bridge_draws": 1, "bridge_seed": "test_idx * 1000",
-            "hf_sigma_px": args.hf_sigma, "edge_thr_m_per_px": args.edge_thr, "edge_thrs_m_per_px": args.edge_thrs,
-            "edge_tols_px": list(tols), "png_range_m": [0.0, vmax], "n_gt_georef_mismatch": int(n_bad)}
+    meta = {"split": f"test ({os.path.basename(cfg_d.test_coord_path)})", "n_patches": len(rows), "px_m": PX_M,
+            "predictions": "raw metres, not clipped", "target_dir": cfg_d.output_dir}
+    if args.runs:
+        meta["checkpoints"] = {m: os.path.join(args.run_root, m, "checkpoint", "best.pth") for m in args.runs}
+    else:
+        meta.update({"bridge_ckpt": "latest.pth (step 3100)", "bridge_steps": args.bridge_steps,
+                     "bridge_draws": 1, "bridge_seed": "test_idx * 1000"})
+    meta.update({"hf_sigma_px": args.hf_sigma, "edge_thr_m_per_px": args.edge_thr, "edge_thrs_m_per_px": args.edge_thrs,
+            "edge_tols_px": list(tols), "png_range_m": [0.0, vmax], "n_gt_georef_mismatch": int(n_bad)})
     with open(os.path.join(out, "summary_metrics.json"), "w") as f:
         json.dump({"meta": meta, "results": results}, f, indent=2)
     with open(os.path.join(out, "per_patch.csv"), "w", newline="") as f:
@@ -541,6 +559,9 @@ if __name__ == "__main__":
     ap.add_argument("--edge_tol", type=int, default=1, help="edge match tolerance in px (also reports 2x)")
     ap.add_argument("--hf_sigma", type=float, default=2.0)
     ap.add_argument("--limit", type=int, default=0, help="debug: first N test patches (use >= the number of ranks)")
+    ap.add_argument("--runs", nargs="+", default=None,
+                    help="evaluate only these CHMv2 baseline runs (best.pth) instead of the fixed nd method set; "
+                         "the test split / targets come from the first run's config.yaml")
     args = ap.parse_args()
     if args.edge_thr not in args.edge_thrs:
         args.edge_thrs = sorted(args.edge_thrs + [args.edge_thr])
@@ -566,11 +587,20 @@ if __name__ == "__main__":
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
-    methods = [RUN_PS, RUN_UP8, RUN_UB12, RUN_SR4IR] + [f"{RUN_BRIDGE}_steps{n}" for n in args.bridge_steps]
-    labels = {RUN_PS: "ps1-h1 (PS input)", RUN_UP8: "up8-h120", RUN_UB12: "up8-h120-ub12", RUN_SR4IR: "sr4ir-cqmix",
-              **{f"{RUN_BRIDGE}_steps{n}": f"bridge-gt, {n} steps" for n in args.bridge_steps}}
-
-    cfg_d = OmegaConf.load(os.path.join(args.run_root, RUN_UP8, "config.yaml")).dataset  # targets in metres
+    if args.runs:
+        methods = list(args.runs)
+        labels = {m: m.replace("baseline_chmv2-lumi-", "") for m in methods}
+        run_cfgs = {m: OmegaConf.load(os.path.join(args.run_root, m, "config.yaml")) for m in methods}
+        args.input_source = {m: c.model.get("input_source", "landsat") for m, c in run_cfgs.items()}
+        cfg_d = run_cfgs[methods[0]].dataset
+        for m, c in run_cfgs.items():  # all runs must share the test split and targets
+            assert (c.dataset.test_coord_path, c.dataset.output_dir) == (cfg_d.test_coord_path, cfg_d.output_dir), m
+            assert not c.dataset.get("use_target_minmax") and not c.dataset.get("use_target_norm"), f"{m}: not metres"
+    else:
+        methods = [RUN_PS, RUN_UP8, RUN_UB12, RUN_SR4IR] + [f"{RUN_BRIDGE}_steps{n}" for n in args.bridge_steps]
+        labels = {RUN_PS: "ps1-h1 (PS input)", RUN_UP8: "up8-h120", RUN_UB12: "up8-h120-ub12", RUN_SR4IR: "sr4ir-cqmix",
+                  **{f"{RUN_BRIDGE}_steps{n}": f"bridge-gt, {n} steps" for n in args.bridge_steps}}
+        cfg_d = OmegaConf.load(os.path.join(args.run_root, RUN_UP8, "config.yaml")).dataset  # targets in metres
     coords = _load_coords(cfg_d.test_coord_path)
     n_total = min(args.limit, len(coords)) if args.limit else len(coords)
     local_idx = list(range(n_total))[args.rank::args.world]
