@@ -1,0 +1,170 @@
+# ts_chm-7-55: time-series CHM model (doc/time_series_chm_design.md) on Landsat
+# cell 7,55 only. 13 years of Landsat (2013-2025) in, 13 yearly canopy-height
+# maps out; one LiDAR label year (2023). Teacher / initialisation = ub12
+# (config/baseline_chmv2-lumi-nd2-up8-h120-ub12.yaml, best.pth); 7,55 is not one
+# of its six training tiles.
+#
+# Differences from the ub12 data recipe (all agreed with the user, 2026-11-24):
+#   - one cell (7,55) instead of the six nd2 tiles; no PlanetScope at all;
+#   - output grid = Landsat grid / 3 (~5.0 m N-S x 3.2 m E-W, same origin),
+#     instead of Landsat / 4 (~3.75 x 2.4 m). The model itself still runs at
+#     ub12 resolution (input 8x Landsat, head output 4x Landsat); its output is
+#     area-averaged 4 -> 3 (src/util/ts_grid.py, exact separable weights);
+#   - label = ps_av_7,55_s2pan.tif (uint16 decimetres, 65535 nodata, 0 = valid
+#     ground), average-resampled onto the 5 m grid;
+#   - patch crops snapped to whole Landsat pixels (output coords multiple of 3),
+#     so input and target windows align exactly;
+#   - Landsat JP2s decoded once into tiled GeoTIFFs (bit-identical values).
+# Block / margin / eval-patch / patch sizes are ub12's physical sizes on the new
+# grid (x 3/4): 3000/120/480/(240,480) -> 2250/90/360/(180,360).
+# Build: sbatch script/depth/make_dataset_time.sh (see make_dataset_time.py).
+
+base_config:
+- config/logging.yaml
+
+wandb:
+  project: marigold
+  name: ts_chm-7-55
+
+dataset:
+  cell: "7,55"
+  years: [2013, 2014, 2015, 2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025]
+  anchor_year: 2023          # LiDAR label year
+
+  root: /flash/project_465002934/dataset_time/ts_7-55
+
+  # --- sources (read only by make_dataset_time.py) ---
+  landsat_src_dir: /flash/project_465002934/data/Landsat/time_trainer/7,55   # landsat_<y>_7,55_p50.jp2
+  chm_src: /flash/project_465002934/dataset_time/chm_time/ps_av_7,55_s2pan.tif
+  chm_src_scale: 0.1         # decimetres -> metres
+  chm_src_nodata: 65535
+  # ub12 whole-scene Hann inference of every year on the 4x Landsat grid
+  # (infer_tiles_timeseries.py --whole_scene), source of the pseudo-labels
+  teacher_mosaic_dir: /flash/project_465002934/Marigold_output/_ts_7-55_teacher_baseline_chmv2-lumi-nd2-up8-h120-ub12/mosaic
+
+  # --- built rasters (what training reads) ---
+  landsat_dir: ${dataset.root}/landsat           # landsat_<y>_7,55_p50.tif, 7 bands uint16
+  chm_path: ${dataset.root}/chm_5m/chm_2023_7,55_5m.tif   # float32 m, NaN nodata
+  pseudo_dir: ${dataset.root}/pseudo_ub12_5m     # chm_<y>.tif, float32 m, NaN nodata
+  # validation reference "teacher + version B" (landtrendr_bma.py on the
+  # teacher mosaics, 4x grid) and its 5 m version (make_dataset_time.py --stages bma)
+  teacher_bma_dir: /flash/project_465002934/Marigold_output/_ts_7-55_teacher_baseline_chmv2-lumi-nd2-up8-h120-ub12/landtrendr_bma
+  bma_dir: ${dataset.root}/teacher_bma_5m
+  out_per_ls: 3              # output px per Landsat px (5 m grid)
+
+  # --- input preprocessing: identical to ub12 (2019 stats for every year) ---
+  selected_bands: [0, 1, 2]
+  input_stats_file: /flash/project_465002934/dataset/CHM_EUR_marigold/LS_test2_statistics.json
+  stats_year: 2019
+  scale_input_to_neg1_1: True
+  # ub12's RandomBrightnessContrast(p=0.5) + RandomGamma(p=0.5), drawn
+  # independently for every year (user's choice); train mode only.
+  augment: per_year
+
+  # --- patch pool + spatial split (nd2 recipe, sizes in 5 m px) ---
+  patch_sizes: [180, 360]
+  num_patches_per_tile: 300000
+  target_range_edges: [0, 5, 10, 15, 20, 25, 30]
+  num_patches_per_target_range: 500
+  train_split: 0.6
+  val_split: 0.2
+  test_split: 0.2
+  split_seed: 42
+  pool_seed: 2026
+  block_size: 2250
+  block_margin: 90
+  eval_patch: 360
+
+  pool_coord_path: ${dataset.root}/split/pool.pkl
+  split_name: split_ts
+  patch_coord_path: ${dataset.root}/split/split_ts_train.pkl
+  val_coord_path: ${dataset.root}/split/split_ts_val.pkl
+  test_coord_path: ${dataset.root}/split/split_ts_test.pkl
+
+  workers: 6
+
+
+# Model: doc section 4. Backbone / DPT neck / height head = ub12 (its config's
+# freezing: DINOv3 layers 13-24 + output LayerNorm train at lr x 0.1, the rest
+# of the backbone frozen; neck + head train). Temporal mixers and change head
+# are new and zero-initialised at their last layer, so the untrained model
+# predicts ub12's anchor-year map for every year.
+model:
+  chmv2_model_id: "/flash/project_465002934/model/models--facebook--dinov3-vitl16-chmv2-dpt-head/snapshots/37130c851a3cf6720f974490707059f5edaeed4e"
+  init_ckpt: /flash/project_465002934/Marigold_output/baseline_chmv2-lumi-nd2-up8-h120-ub12/checkpoint/best.pth
+  freeze_backbone: True
+  unfreeze_last_n: 12
+  input_scale: 2              # input = 8x Landsat, head output = 4x Landsat (ub12)
+  temporal_dim: 256
+  temporal_layers: 2          # user's choice (doc: 1-2)
+  temporal_heads: 8
+  change_width: 128
+  change_layers: 3            # user's choice (doc: 2-3)
+  g_max: 3.0                  # m/yr, hard growth bound
+  # change parametrisation: dh/da = +-1 at a = 0 for every height (user's
+  # choice 2026-11-24, see depthfm/ts_chm.py); eps only guards divisions
+  eps: 1.0e-4
+  change_param: exp           # exp (slope-1 form, default) | doc (the design doc's form, control)
+  a_bound: 0.0                # > 0: a = a_bound * tanh(a / a_bound), m per year; 0 = unbounded
+  grad_ckpt: True             # per-year backbone / neck, per-pair change head
+
+
+# Loss: doc section 5. L = L_lidar + L_pseudo + drop_lambda * L_drop, all on
+# the 5 m output. Huber delta 120 (= MSE in practice, as ub12).
+loss:
+  huber_delta: 120.0
+  pseudo_weight: 1.0
+  # abs: L_pseudo on levels (h_t vs T_t, runs up to ts_chm-7-55-l1); delta: on
+  # changes from the anchor year ((h_t - h_a) vs (T_t - T_a)), user's choice
+  # 2026-11-30 after the 2023 step found on 7,54 (LiDAR vs teacher level gap).
+  pseudo_mode: delta
+  drop_lambda: 1.0            # to sweep in step 3: {0.1, 1, 10}
+  drop_c: 1.0                 # m, L_drop = mean log(1 + D_t / c)
+
+
+# Optimizer / schedule / trainer: ub12's recipe except the LR, x 0.25 for every
+# group (user's choice 2026-11-24 after the 80-step comparison): neck + head
+# 1e-4, unfrozen backbone 1e-5, new modules 1e-4 after the warmup. At ub12's
+# 4e-4 the change head diverged (|a| up to 475-807, with either change form)
+# and the anchor-year R2 fell from 0.85 to 0.74-0.78 in 80 steps.
+optimizer:
+  lr: 1.0e-04
+  weight_decay: 3.0e-04
+  backbone_lr_mult: 0.1
+  # New modules (temporal mixers, change head): linear warmup from 0 over this
+  # many optimizer steps (actual steps, not scaled), then the cosine.
+  new_module_warmup: 100
+  new_module_lr_mult: 1.0     # new modules' lr = lr x this (after warmup)
+
+lr_scheduler:
+  eta_min: 1.0e-07
+
+# Two 13-year samples per GPU, no accumulation: ub12's batch setting. On 64
+# GPUs a real batch of 128 and, with the step scaling below, ub12's 3125
+# steps = 400k samples. Measured 2026-11-24 (1 GCD, fwd + bwd): 360 px 17.2 s,
+# 38.9 GiB peak (50 GiB reserved of 64); 180 px 3.8 s, 10.7 GiB.
+# The script scales max_iter and the periods by (accumulation x world size) / 4
+# at runtime, like ub12's.
+dataloader:
+  effective_batch_size: 2
+  max_train_batch_size: 2
+  seed: 2024
+
+trainer:
+  log_period: 10
+  save_period: 1000
+  validation_period: 1000
+  target_vis_vmax: 30.0
+  ddp_find_unused_parameters: False
+
+max_epoch: 100000
+# Nominal; scaled at runtime by world size x accumulation / 4 = 16 on 64 GPUs
+# -> 1562 steps x 128 = 200k samples (~80 epochs of the 2448 train patches;
+# user's choice 2026-11-24; ub12 had 50000 -> 3125 steps / 400k). The periods
+# above become 62 / 62 / 1 steps.
+max_iter: 25000
+
+eval:
+  eval_metrics: [r2, mae, rmse]
+  ub12_reference: True        # also score ub12 itself on every validation subset
+  flat_stride: 3              # pixel subsampling for the flatness median
