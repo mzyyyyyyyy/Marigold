@@ -118,6 +118,11 @@ loss:
   # changes from the anchor year ((h_t - h_a) vs (T_t - T_a)), user's choice
   # 2026-11-30 after the 2023 step found on 7,54 (LiDAR vs teacher level gap).
   pseudo_mode: delta
+  # Pseudo-label-only training (2026-12-07; the 7,55 label shows the state of
+  # ~end of 2020, not 2023): --set loss.lidar_weight=0 loss.pseudo_anchor=true
+  # loss.pseudo_mode=abs eval.select_metric=loss
+  lidar_weight: 1.0           # 0: no label loss (still logged)
+  pseudo_anchor: false        # true: the anchor year is in L_pseudo too (abs mode)
   drop_lambda: 1.0            # to sweep in step 3: {0.1, 1, 10}
   drop_c: 1.0                 # m, L_drop = mean log(1 + D_t / c)
 
@@ -168,3 +173,8 @@ eval:
   eval_metrics: [r2, mae, rmse]
   ub12_reference: True        # also score ub12 itself on every validation subset
   flat_stride: 3              # pixel subsampling for the flatness median
+  select_metric: r2           # best.pth by: r2 (anchor year vs label) | loss (validation objective)
+  # *_stable metrics: label px whose teacher value stays within stable_thresh m
+  # of its anchor-year value from anchor - stable_back years to the last year
+  stable_thresh: 3.0
+  stable_back: 4

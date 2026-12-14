@@ -3,10 +3,14 @@ Time-series CHM training (doc/time_series_chm_design.md sections 4, 5, 7):
 13 yearly Landsat images -> 13 yearly height maps on the 5 m grid, model
 depthfm/ts_chm.py initialised from ub12, data from make_dataset_time.py.
 
-  L = L_lidar + pseudo_weight * L_pseudo + drop_lambda * L_drop
+  L = lidar_weight * L_lidar + pseudo_weight * L_pseudo + drop_lambda * L_drop
     L_lidar  Huber(delta) on the anchor year (2023) vs the LiDAR label, mean over valid px
     L_pseudo Huber(delta) vs the frozen ub12 teacher on the other 12 years
              (precomputed whole-scene Hann maps), mean over valid px per year, then over years
+  Pseudo-label-only training (2026-12-07: the 7,55 label shows the state of
+  ~end of 2020, not 2023, see ts_losses): loss.lidar_weight=0
+  loss.pseudo_anchor=true loss.pseudo_mode=abs eval.select_metric=loss, i.e.
+  L_pseudo on all 13 years and no label anywhere in training or selection.
     L_drop   mean log(1 + D_t / c), D_t = max(h_{t-1} - h_t, 0) over the 12 year pairs
 
 Same training / logging recipe as train_baseline_chmv2.py: SLURM-env DDP, the
@@ -15,8 +19,15 @@ anchor-year val R2 on a rotating 10% val window, final full test from best.pth
 (test_metrics.json), persistent train workers + num_workers=0 evaluation.
 
 Validation metrics (val/*; the same on the test set as test_final/*):
-  r2 / rmse / mae              anchor year vs LiDAR (selects the checkpoint)
+  r2 / rmse / mae              anchor year vs LiDAR (selects the checkpoint when eval.select_metric=r2)
+  loss / loss_*                the training objective on the validation patches (selects the checkpoint
+                               when eval.select_metric=loss, lowest wins)
+  r2_stable / rmse_stable / mae_stable   anchor year vs LiDAR on "stable" px only: teacher within
+                               eval.stable_thresh (3 m) of its anchor-year value in every year from
+                               anchor - eval.stable_back (4) to the last year, where the label's date
+                               does not matter; teacher_*_stable the same for the teacher
   pseudo_rmse                  other 12 years vs the teacher
+  pseudo_anchor_rmse           anchor year vs the teacher
   pseudo_delta_rmse            same on the change from the anchor year, (h_t - h_a) vs (T_t - T_a)
   anchor_spike_abs             mean |h_a - (h_a-1 + h_a+1)/2| (anchor-year step; see spike_sums)
   other_spike_abs              same for the interior years not adjacent to the anchor
@@ -112,15 +123,28 @@ def ts_losses(h5, batch, anchor, lc):
     alone and the teacher only supplies the year-to-year changes (fix for the
     2023 step: LiDAR and teacher levels differ by height class, e.g. LiDAR
     ~0.5 m lower at 2-10 m and ~0.5 m higher at 20-25 m on 7,55, which the abs
-    loss forces into the 2022->2023 / 2023->2024 changes)."""
+    loss forces into the 2022->2023 / 2023->2024 changes).
+
+    loss.lidar_weight (default 1) scales L_lidar; loss.pseudo_anchor (default
+    false) also puts the anchor year into L_pseudo (abs mode). Both together,
+    lidar_weight 0 + pseudo_anchor true, give pseudo-label-only training: the
+    7,55 label turned out to show the state of ~end of 2020 (clear-cuts the
+    teacher dates 2021-2023 are still forest in it), so the anchor learned to
+    output the pre-cut height from the other years' images (7,54, 2026-12-07);
+    L_lidar is then still computed and logged, with no gradient."""
     B, T = h5.shape[:2]
-    l_lidar, _ = masked_huber(h5[:, anchor], batch["chm"][:, 0], batch["chm_valid"][:, 0], lc.huber_delta)
+    w_lidar = float(lc.get("lidar_weight", 1.0))
+    with torch.set_grad_enabled(w_lidar > 0 and torch.is_grad_enabled()):
+        l_lidar, _ = masked_huber(h5[:, anchor], batch["chm"][:, 0], batch["chm_valid"][:, 0], lc.huber_delta)
     mode = lc.get("pseudo_mode", "abs")
     assert mode in ("abs", "delta"), mode
+    with_anchor = bool(lc.get("pseudo_anchor", False))
+    assert mode == "abs" or (w_lidar > 0 and not with_anchor), \
+        "delta mode takes its level from the label: needs lidar_weight > 0 and pseudo_anchor false"
     tp, tv = batch["pseudo"], batch["pseudo_valid"]
     per_year = []
     for t in range(T):
-        if t == anchor:
+        if t == anchor and not with_anchor:
             continue
         if mode == "abs":
             l, ok = masked_huber(h5[:, t], tp[:, t], tv[:, t], lc.huber_delta)
@@ -132,7 +156,7 @@ def ts_losses(h5, batch, anchor, lc):
     l_pseudo = torch.stack(per_year).mean() if per_year else h5.sum() * 0.0
     drop = F.relu(h5[:, :-1] - h5[:, 1:])
     l_drop = torch.log1p(drop / float(lc.drop_c)).mean()
-    total = l_lidar + float(lc.pseudo_weight) * l_pseudo + float(lc.drop_lambda) * l_drop
+    total = w_lidar * l_lidar + float(lc.pseudo_weight) * l_pseudo + float(lc.drop_lambda) * l_drop
     return total, {"loss_lidar": l_lidar, "loss_pseudo": l_pseudo, "loss_drop": l_drop}
 
 
@@ -250,7 +274,7 @@ def make_vis_figure(samples, years, vmax):
 @torch.no_grad()
 def validate(model, dataset, device, anchor, g_max, years, ub12=None, val_offset=0, full=False,
              n_vis=4, global_rank=0, world_size=1, is_distributed=False, range_edges=None, flat_stride=3,
-             vmax=30.0, group=None):
+             vmax=30.0, group=None, loss_cfg=None, stable_thresh=3.0, stable_back=4):
     raw = _raw(model)
     raw.eval()
     n_total = len(dataset)
@@ -262,22 +286,35 @@ def validate(model, dataset, device, anchor, g_max, years, ub12=None, val_offset
     local = indices[global_rank::world_size] if is_distributed else indices
     loader = DataLoader(Subset(dataset, local), batch_size=1, shuffle=False, num_workers=0)
 
-    P = {k: [] for k in ("pred", "gt", "teacher_a", "bma_a", "ub12", "group")}
+    P = {k: [] for k in ("pred", "gt", "teacher_a", "bma_a", "ub12", "group", "pred_s", "gt_s", "teacher_s")}
+    vloss = {}  # sums of the training objective and its parts over patches, "n" = patch count
     sums = {"": {}, "teacher_": {}, "bma_": {}}
     ratios = {"": [], "bma_": []}
     # squared error, count vs teacher (non-anchor years): levels ("", "bma_")
     # and changes from the anchor year ("d", "bma_d")
-    pse = {"": [0.0, 0.0], "bma_": [0.0, 0.0], "d": [0.0, 0.0], "bma_d": [0.0, 0.0]}
+    pse = {"": [0.0, 0.0], "bma_": [0.0, 0.0], "d": [0.0, 0.0], "bma_d": [0.0, 0.0], "a": [0.0, 0.0]}
     vis = []
     for batch in tqdm(loader, desc="Validation", leave=False, disable=(global_rank != 0)):
         batch = {k: v.squeeze(0).to(device) for k, v in batch.items()}
         x01 = (batch["image"] + 1) / 2
-        h5 = raw(x01, batch["ls_valid"])["h5"][0].float().cpu()          # (T, H, W)
+        h5 = raw(x01, batch["ls_valid"])["h5"].float()
+        if loss_cfg is not None:
+            tot, parts = ts_losses(h5, batch, anchor, loss_cfg)
+            for k, v in (("loss", tot), *parts.items()):
+                vloss[k] = vloss.get(k, 0.0) + float(v)
+            vloss["n"] = vloss.get("n", 0.0) + 1.0
+        h5 = h5[0].cpu()                                                 # (T, H, W)
         gt, gv = batch["chm"][0, 0].cpu(), batch["chm_valid"][0, 0].cpu()
         teacher = batch["pseudo"][0].cpu()
         pv = batch["pseudo_valid"][0].cpu()
         bma = batch["ref_bma"][0].cpu() if "ref_bma" in batch else None
         P["pred"].append(h5[anchor][gv]); P["gt"].append(gt[gv]); P["teacher_a"].append(teacher[anchor][gv])
+        lo = max(0, anchor - stable_back)
+        st = gv & pv[lo:].all(0) & ((teacher[lo:] - teacher[anchor]).abs().amax(0) < stable_thresh)
+        P["pred_s"].append(h5[anchor][st]); P["gt_s"].append(gt[st]); P["teacher_s"].append(teacher[anchor][st])
+        ma = pv[anchor]
+        pse["a"][0] += float(((h5[anchor] - teacher[anchor]) ** 2)[ma].sum())
+        pse["a"][1] += float(ma.sum())
         if bma is not None:
             P["bma_a"].append(bma[anchor][gv])
         if ub12 is not None:
@@ -314,7 +351,7 @@ def validate(model, dataset, device, anchor, g_max, years, ub12=None, val_offset
                         "traj_bma": None if bma is None else bma.mean((1, 2)).numpy()})
     model.train()
 
-    payload = (P, sums, ratios, pse, vis)
+    payload = (P, sums, ratios, pse, vis, vloss)
     if is_distributed:
         gathered = [None] * world_size
         dist.all_gather_object(gathered, payload, group=group)
@@ -331,6 +368,7 @@ def validate(model, dataset, device, anchor, g_max, years, ub12=None, val_offset
     ratios = {n: [r for g in gathered for r in g[2][n]] for n in gathered[0][2]}
     pse = {n: [sum(g[3][n][0] for g in gathered), sum(g[3][n][1] for g in gathered)] for n in gathered[0][3]}
     vis = [v for g in gathered for v in g[4]][:n_vis]
+    vloss = {k: sum(g[5].get(k, 0.0) for g in gathered) for k in gathered[0][5]}
 
     gt_all = torch.cat(P["gt"])
     metrics = compute_metrics(torch.cat(P["pred"]), gt_all)
@@ -339,6 +377,15 @@ def validate(model, dataset, device, anchor, g_max, years, ub12=None, val_offset
         metrics.update({f"bma_{k}": v for k, v in compute_metrics(torch.cat(P["bma_a"]), gt_all).items()})
     if P["ub12"]:
         metrics.update({f"ub12_{k}": v for k, v in compute_metrics(torch.cat(P["ub12"]), gt_all).items()})
+    gt_s = torch.cat(P["gt_s"])
+    if gt_s.numel() > 1:
+        metrics["stable_frac"] = gt_s.numel() / max(gt_all.numel(), 1)
+        metrics.update({f"{k}_stable": v for k, v in compute_metrics(torch.cat(P["pred_s"]), gt_s).items()})
+        metrics.update({f"teacher_{k}_stable": v for k, v in compute_metrics(torch.cat(P["teacher_s"]), gt_s).items()})
+    if vloss.get("n"):
+        metrics.update({k: v / vloss["n"] for k, v in vloss.items() if k != "n"})
+    if pse["a"][1]:
+        metrics["pseudo_anchor_rmse"] = float(np.sqrt(pse["a"][0] / pse["a"][1]))
     for n in ("", "bma_"):
         if pse[n][1]:
             metrics[f"{n}pseudo_rmse"] = float(np.sqrt(pse[n][0] / pse[n][1]))
@@ -602,7 +649,13 @@ def main():
     flat_stride = int(cfg.eval.get("flat_stride", 3))
     vkw = dict(anchor=anchor, g_max=g_max, years=years, ub12=ub12, global_rank=global_rank,
                world_size=world_size, is_distributed=is_distributed, flat_stride=flat_stride, vmax=vmax,
-               group=train_pg)
+               group=train_pg, loss_cfg=cfg.loss, stable_thresh=float(cfg.eval.get("stable_thresh", 3.0)),
+               stable_back=int(cfg.eval.get("stable_back", 4)))
+    # Checkpoint selection: "r2" = anchor year vs the label (highest), "loss" =
+    # the training objective on the validation window (lowest; label-free when
+    # loss.lidar_weight is 0).
+    sel = cfg.eval.get("select_metric", "r2")
+    assert sel in ("r2", "loss"), sel
 
     def log_eval(metrics, fig, prefix):
         logging.info(f"[step {step}] {prefix}: {json.dumps({k: round(v, 5) for k, v in metrics.items()})}")
@@ -663,17 +716,18 @@ def main():
                              + f" peak_mem={mem:.1f}GiB")
                 wandb.log(log, step=step)
                 tb_logger.log_dict(log, global_step=step)
-                pbar.set_postfix(loss=f"{loss.item():.3f}", r2=f"{best_r2:.4f}")
+                pbar.set_postfix(loss=f"{loss.item():.3f}", best=f"{best_r2:.4f}")
 
             if step % cfg.trainer.validation_period == 0:
                 metrics, fig = validate(model, val_ds, device, val_offset=val_offset, **vkw)
                 val_offset = (val_offset + val_k) % len(val_ds)
                 if is_main:
                     log_eval(metrics, fig, "val")
-                    if metrics["r2"] > best_r2:
-                        best_r2 = metrics["r2"]
+                    score = metrics["r2"] if sel == "r2" else -metrics["loss"]
+                    if score > best_r2:
+                        best_r2 = score
                         save_checkpoint(model, optimizer, lr_scheduler, step, out_dir_ckpt, "best")
-                        logging.info(f"New best val R²={best_r2:.4f} at step {step}")
+                        logging.info(f"New best val {sel}={metrics[sel]:.4f} at step {step}")
                 if is_distributed:
                     _barrier()
             if is_main and step % cfg.trainer.save_period == 0:
@@ -700,7 +754,7 @@ def main():
             json.dump({"step": step, "n_test_patches": len(test_ds), "ckpt": best, "metrics": metrics}, f, indent=1)
         if args.eval_only is None:
             save_checkpoint(model, optimizer, lr_scheduler, step, out_dir_ckpt, "final")
-        logging.info(f"Training finished at step {step}. Best val R²={best_r2:.4f}")
+        logging.info(f"Training finished at step {step}. Best val {sel}={best_r2 if sel == 'r2' else -best_r2:.4f}")
     if is_distributed:
         _barrier()
         dist.destroy_process_group()

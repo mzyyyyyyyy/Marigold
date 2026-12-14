@@ -15,7 +15,18 @@ h_t - h_{t-1} <= g_max.
 
 Years: every landsat_<y>_<cell>_p50.jp2 in --landsat_dir; they must be the
 model's years. Grids must share origin and pixel size; the common extent is
-used (some composites have an extra row).
+used (some composites have an extra row). With --fill_missing a model year
+without a file gets the image of the nearest available year (the earlier one
+on a tie) so that the 13-year model can run; no map is written for such a
+year and info.json lists it under filled_years (user's choice 2026-12-08 for
+-18,17: no 2025; 41,-1: no 2015, 2025).
+
+Input scaling: the training p1 / p99 (2019 stats of the training tiles) for
+every year. --scene_norm_year Y replaces them by this scene's own p1 / p99 of
+year Y (same bands, px with all bands > 0, every 4th px), again one set for
+every year: for scenes whose brightness is outside the training range (user's
+choice 2026-12-08 for -18,17, Sahel: 97% of the px above the training p99 in
+all three bands, i.e. clipped to white). The values go to info.json.
 
 Stages (each rank independent, no collectives; SLURM_PROCID / SLURM_NTASKS):
   infer  windows split contiguously (row-major) over the ranks; each rank
@@ -58,14 +69,25 @@ def build_plan(args, years_model):
     pat = os.path.join(args.landsat_dir, f"landsat_*_{args.cell}_p50.jp2")
     paths = {int(os.path.basename(p).split("_")[1]): p for p in glob.glob(pat)}
     years = sorted(paths)
-    assert years == years_model, f"Landsat years {years} != model years {years_model}"
-    grid, sizes = None, {}
+    assert years, f"no file matches {pat}"
+    assert set(years) <= set(years_model), f"Landsat years {years} not all in the model years {years_model}"
+    filled = {y: min(years, key=lambda a: (abs(a - y), a)) for y in years_model if y not in paths}
+    assert not filled or args.fill_missing, f"Landsat years {years} != model years {years_model} (--fill_missing?)"
+    paths.update({y: paths[src] for y, src in filled.items()})
+    # Same grid up to float rounding of the transform (-18,17 / 41,-1: one
+    # year differs from the others by ~1e-11 px); the most common one is used.
+    grids, sizes = {}, {}
     for y in years:
         with rasterio.open(paths[y]) as src:
-            g = (src.crs, src.transform)
+            grids[y] = (src.crs, src.transform)
             sizes[y] = src.shape
-        assert grid is None or g == grid, f"{paths[y]}: CRS / origin / pixel size differ"
-        grid = g
+    tfs = [g[1] for g in grids.values()]
+    grid = (grids[years[0]][0], max(set(tfs), key=tfs.count))
+    for y, (crs, tf) in grids.items():
+        d = [abs(u - v) for u, v in zip(tf, grid[1])]
+        ok = (crs == grid[0] and max(d[0], d[4]) <= 1e-9 * abs(grid[1].a) and d[1] == d[3] == 0
+              and max(d[2], d[5]) <= 1e-6 * abs(grid[1].a))
+        assert ok, f"{paths[y]}: CRS / origin / pixel size differ"
     H, W = min(s[0] for s in sizes.values()), min(s[1] for s in sizes.values())
     for y, s in sizes.items():
         if s != (H, W):
@@ -73,7 +95,8 @@ def build_plan(args, years_model):
     roffs, _, _ = axis_windows(H, args.window, args.stride)
     coffs, _, _ = axis_windows(W, args.window, args.stride)
     windows = [(r, c) for r in roffs for c in coffs]
-    return dict(paths=paths, years=years, crs=grid[0], ls_tf=grid[1], H=H, W=W, windows=windows)
+    return dict(paths=paths, years=list(years_model), filled=filled, crs=grid[0], ls_tf=grid[1], H=H, W=W,
+                windows=windows)
 
 
 def load_model(run_dir, ckpt, device):
@@ -90,6 +113,15 @@ def load_model(run_dir, ckpt, device):
     p1 = np.array([stats["p1"][b] for b in bands], np.float32).reshape(-1, 1, 1)
     p99 = np.array([stats["p99"][b] for b in bands], np.float32).reshape(-1, 1, 1)
     return model, cfg, years, bands, p1, p99
+
+
+def scene_stats(path, bands, step=4):
+    """Per-band p1 / p99 of one Landsat file, shaped like load_model's."""
+    with rasterio.open(path) as src:
+        a = src.read(indexes=[i + 1 for i in bands])[:, ::step, ::step]
+    v = a[:, (a > 0).all(0)].astype(np.float32)
+    p = np.percentile(v, [1, 99], axis=1).astype(np.float32)
+    return p[0].reshape(-1, 1, 1), p[1].reshape(-1, 1, 1)
 
 
 @torch.no_grad()
@@ -124,11 +156,14 @@ def run_infer(args, plan, model, bands, p1, p99, k, rank, world, device):
     out = win * k
     weight = window_weights("hann", out, win, plan["H"], W)
     r_min, r_max = min(w[0] for w in mine), max(w[0] for w in mine) + win
-    imgs = []
+    read = {}
     for y in plan["years"]:
-        with rasterio.open(plan["paths"][y]) as src:
-            imgs.append(src.read(indexes=[i + 1 for i in bands], window=Window(0, r_min, W, r_max - r_min)))
-    imgs = np.stack(imgs)                                         # (T, C, rows, W) raw
+        p = plan["paths"][y]
+        if p not in read:
+            with rasterio.open(p) as src:
+                read[p] = src.read(indexes=[i + 1 for i in bands], window=Window(0, r_min, W, r_max - r_min))
+    imgs = np.stack([read[plan["paths"][y]] for y in plan["years"]])   # (T, C, rows, W) raw
+    del read
     n_invalid = int((imgs == 0).any(1).sum())
     logging.info(f"[rank {rank}] rows {r_min}-{r_max}, Landsat px-years with a 0 band: {n_invalid}")
     acc = np.zeros((T, (r_max - r_min) * k, W * k), np.float32)
@@ -151,7 +186,8 @@ def run_infer(args, plan, model, bands, p1, p99, k, rank, world, device):
             logging.info(f"[rank {rank}] {s + len(batch)}/{len(mine)} windows, {el / 60:.1f} min, "
                          f"ETA {el / (s + len(batch)) * (len(mine) - s - len(batch)) / 60:.1f} min")
     for t, y in enumerate(plan["years"]):
-        save_retry(os.path.join(part_dir, f"acc_{y}_{tag}.npy"), acc[t])
+        if y not in plan["filled"]:
+            save_retry(os.path.join(part_dir, f"acc_{y}_{tag}.npy"), acc[t])
     save_retry(os.path.join(part_dir, f"wsum_{tag}.npy"), wsum)
     with open(done, "w") as f:
         json.dump({"r0": r_min * k, "rows": int(acc.shape[1]), "n_windows": len(mine)}, f)
@@ -175,7 +211,7 @@ def run_merge(args, plan, k, rank, world, run_name):
     for r, m in meta.items():
         wsum[m["r0"]:m["r0"] + m["rows"]] += np.load(os.path.join(part_dir, f"wsum_r{r}of{n_inf}.npy"))
     valid = wsum > 0
-    for y in plan["years"][rank::world]:
+    for y in [y for y in plan["years"] if y not in plan["filled"]][rank::world]:
         path = os.path.join(args.out_dir, f"chm_{y}.tif")
         if os.path.exists(path):
             logging.info(f"{y}: exists, skipped")
@@ -209,6 +245,10 @@ def main():
     ap.add_argument("--window", type=int, default=120, help="Landsat px (training patch 360 px at 5 m)")
     ap.add_argument("--stride", type=int, default=60, help="Landsat px")
     ap.add_argument("--batch", type=int, default=2, help="windows per forward (each = all years)")
+    ap.add_argument("--fill_missing", action="store_true",
+                    help="model years without a Landsat file: feed the nearest available year, write no map")
+    ap.add_argument("--scene_norm_year", type=int, default=None,
+                    help="scale the input with this scene's own p1 / p99 of that year instead of the training stats")
     args = ap.parse_args()
     rank = int(os.environ.get("SLURM_PROCID", 0))
     world = int(os.environ.get("SLURM_NTASKS", 1))
@@ -225,6 +265,16 @@ def main():
         logging.info(f"{args.cell}: years {plan['years'][0]}-{plan['years'][-1]}, Landsat {plan['H']}x{plan['W']}, "
                      f"{len(plan['windows'])} windows of {args.window} px (stride {args.stride}); output "
                      f"{plan['W'] * k}x{plan['H'] * k} px on Landsat / {k}; run {args.run_dir} ({args.ckpt})")
+        if plan["filled"]:
+            logging.warning(f"model years without a file, fed with another year's image and not written: {plan['filled']}")
+    norm = {"input_norm": "training stats"}
+    if args.scene_norm_year is not None:
+        assert args.scene_norm_year in plan["years"] and args.scene_norm_year not in plan["filled"]
+        s_p1, s_p99 = scene_stats(plan["paths"][args.scene_norm_year], [int(b) for b in cfg.dataset.selected_bands])
+        norm = {"input_norm": f"scene p1/p99 of {args.scene_norm_year}", "p1": s_p1.ravel().tolist(),
+                "p99": s_p99.ravel().tolist()}
+        if rank == 0:
+            logging.warning(f"input scaled with the scene's own stats: {norm}")
     if args.stage == "plan":
         return
     if args.stage == "infer":
@@ -233,14 +283,17 @@ def main():
         device = torch.device(f"cuda:{local % n}")
         torch.cuda.set_device(device)
         model, cfg, years, bands, p1, p99 = load_model(args.run_dir, args.ckpt, device)
+        if args.scene_norm_year is not None:
+            p1, p99 = s_p1, s_p99
         run_infer(args, plan, model, bands, p1, p99, k, rank, world, device)
     else:
         run_merge(args, plan, k, rank, world, os.path.basename(args.run_dir))
         if rank == 0:
             with open(os.path.join(args.out_dir, "info.json"), "w") as f:
                 json.dump({"run": args.run_dir, "ckpt": args.ckpt, "cell": args.cell, "landsat_dir": args.landsat_dir,
-                           "years": plan["years"], "window": args.window, "stride": args.stride, "blend": "hann",
-                           "grid": f"Landsat / {k}", "nodata": NODATA, "units": "m"}, f, indent=1)
+                           "years": [y for y in plan["years"] if y not in plan["filled"]],
+                           "filled_years": {str(y): src for y, src in plan["filled"].items()}, "window": args.window, "stride": args.stride, "blend": "hann",
+                           "grid": f"Landsat / {k}", "nodata": NODATA, "units": "m", **norm}, f, indent=1)
 
 
 if __name__ == "__main__":
