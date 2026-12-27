@@ -21,6 +21,11 @@ on a tie) so that the 13-year model can run; no map is written for such a
 year and info.json lists it under filled_years (user's choice 2026-12-08 for
 -18,17: no 2025; 41,-1: no 2015, 2025).
 
+Single-year models (SingleYearCHM, train_ts_chm.py with model.temporal
+false and one year): --input_year Y runs the model on landsat_<Y> (it has no
+year input) and writes chm_<Y>.tif (2026-12-25: the 7,55 2023 single-year
+model on the Denmark 2019 images).
+
 Input scaling: the training p1 / p99 (2019 stats of the training tiles) for
 every year. --scene_norm_year Y replaces them by this scene's own p1 / p99 of
 year Y (same bands, px with all bands > 0, every 4th px), again one set for
@@ -68,6 +73,10 @@ NODATA = -9999.0
 def build_plan(args, years_model):
     pat = os.path.join(args.landsat_dir, f"landsat_*_{args.cell}_p50.jp2")
     paths = {int(os.path.basename(p).split("_")[1]): p for p in glob.glob(pat)}
+    if args.input_year is not None:  # single-year model: one map from this year's image
+        assert len(years_model) == 1, f"--input_year needs a single-year model, model years {years_model}"
+        assert args.input_year in paths, f"no Landsat {args.input_year} for {args.cell} in {args.landsat_dir}"
+        paths, years_model = {args.input_year: paths[args.input_year]}, [args.input_year]
     years = sorted(paths)
     assert years, f"no file matches {pat}"
     assert set(years) <= set(years_model), f"Landsat years {years} not all in the model years {years_model}"
@@ -247,6 +256,9 @@ def main():
     ap.add_argument("--batch", type=int, default=2, help="windows per forward (each = all years)")
     ap.add_argument("--fill_missing", action="store_true",
                     help="model years without a Landsat file: feed the nearest available year, write no map")
+    ap.add_argument("--input_year", type=int, default=None,
+                    help="single-year model (model.temporal false, one year): run it on this year's image "
+                         "(the model has no year input) and write chm_<input_year>.tif")
     ap.add_argument("--scene_norm_year", type=int, default=None,
                     help="scale the input with this scene's own p1 / p99 of that year instead of the training stats")
     args = ap.parse_args()

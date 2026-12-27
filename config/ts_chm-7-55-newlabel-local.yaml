@@ -1,0 +1,57 @@
+# ts_chm-7-55-newlabel-local: TSD (ts_chm-7-55-l1-delta) retrained on the local
+# RTX 5090 with the corrected 7,55 label (2026-12-25). Everything else is the
+# LUMI TSD run: same model, loss (pseudo_mode delta, lidar_weight 1,
+# drop_lambda 1), LR schedule, samples per step and step count.
+#
+# Changes from config/ts_chm-7-55.yaml:
+#   - label: ps_2023_7,55_sharp_new.tif (uint16 dm, 65535 nodata, ~3.8 m;
+#     anchor year still 2023). The old ps_av_7,55_s2pan.tif showed ~end of 2020.
+#   - split: the LUMI pool/split pkl files are copied unchanged into
+#     <root>/split (user's choice), so old and new TSD share their test
+#     patches. The dataset reads only the config paths, not the pkl's
+#     output_path, and the per-height-range test metrics re-derive p75 from
+#     the current label.
+#   - teacher: ub12 re-run locally (infer_tiles_timeseries.py --whole_scene,
+#     run dir /mnt/data/Marigold_output/baseline_chmv2-lumi-nd2-up8-h120-ub12
+#     = the LUMI best.pth with local paths). Check on 7,54 / 2019: max |diff|
+#     to the LUMI mosaic 0.004 m.
+#   - one GPU: 1 sample per micro-batch x 128 accumulation = LUMI's 2 x 64
+#     GPUs = 128 samples per optimizer step (no BatchNorm in the model). The
+#     script divides max_iter and the periods by accum x world_size / 4 = 32.
+#   - 400 steps instead of 1562 (user's choice 2026-12-25): the LUMI TSD
+#     validation R2 reached its plateau (0.905-0.92) by step 200-400 and did
+#     not rise after. 12800 / 32 = 400 steps, 51k samples; the cosine LR runs
+#     over these 400 steps. Validation + checkpoint every 1600 / 32 = 50 steps.
+#   - bf16 autocast (trainer.bf16, user's choice 2026-12-25): ~1.05 s per
+#     sample vs ~2.9 s in fp32, so ~15 h instead of ~7 days for 1562 steps.
+#
+# Build:  make_dataset_time.py --config <this> --stages landsat chm pseudo bma
+# Train:  train_ts_chm.py --config <this> --output_dir /mnt/data/Marigold_output --run_name ts_chm-7-55-newlabel-delta
+
+base_config:
+- config/ts_chm-7-55.yaml
+
+dataset:
+  root: /mnt/data/dataset_time/ts_7-55_newlabel
+  landsat_src_dir: /mnt/data/data/Landsat/time_trainer/7,55
+  chm_src: /mnt/data/dataset/chm_time/ps_2023_7,55_sharp_new.tif
+  teacher_mosaic_dir: /mnt/data/Marigold_output/_ts_7-55_teacher_baseline_chmv2-lumi-nd2-up8-h120-ub12/mosaic
+  teacher_bma_dir: /mnt/data/Marigold_output/_ts_7-55_teacher_baseline_chmv2-lumi-nd2-up8-h120-ub12/landtrendr_bma
+  input_stats_file: /mnt/data/dataset/CHM_EUR/LS_test2_statistics.json
+  workers: 8
+
+model:
+  chmv2_model_id: /home/tree/.cache/huggingface/hub/models--facebook--dinov3-vitl16-chmv2-dpt-head/snapshots/37130c851a3cf6720f974490707059f5edaeed4e
+  init_ckpt: /mnt/data/Marigold_output/baseline_chmv2-lumi-nd2-up8-h120-ub12/checkpoint/best.pth
+
+dataloader:
+  effective_batch_size: 128
+  max_train_batch_size: 1
+
+trainer:
+  bf16: True
+  log_period: 32
+  save_period: 1600
+  validation_period: 1600
+
+max_iter: 12800

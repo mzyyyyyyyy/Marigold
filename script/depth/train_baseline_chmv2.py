@@ -323,7 +323,7 @@ def save_checkpoint(model, optimizer, lr_scheduler, step, out_dir, name="latest"
 
 
 def load_checkpoint(model, optimizer, lr_scheduler, path):
-    ckpt = torch.load(path, map_location="cpu")
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)  # own checkpoints (contain numpy scalars)
     _raw(model).load_state_dict(ckpt["model_state_dict"])
     optimizer.load_state_dict(ckpt["optimizer_state"])
     if lr_scheduler and ckpt.get("lr_scheduler_state"):

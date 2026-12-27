@@ -17,6 +17,10 @@ for every year:
   pseudo_valid (B, T, H, W)     bool, teacher finite and that year's Landsat
                                 pixel valid (H = out_per_ls * h)
 
+dataset.load_pseudo (default true): false skips the teacher rasters entirely
+(single-year model trained on the label only, 2026-12-25): pseudo is 0 and
+pseudo_valid all false, so the pseudo loss and teacher metrics have no pixels.
+
 Batching follows LazyPatchDataset: in train mode every item is a batch of
 batch_size patches of one randomly chosen patch size (DataLoader batch_size
 must then be 1 / None); in eval mode (deterministic_eval) item idx is exactly
@@ -99,6 +103,7 @@ class TimeSeriesPatchDataset(Dataset):
         self.p99 = np.array([stats["p99"][b] for b in self.bands], np.float32)
         self.scale_to_neg1_1 = bool(d.scale_input_to_neg1_1)
         self.ls_paths = [os.path.join(d.landsat_dir, f"landsat_{y}_{d.cell}_p50.tif") for y in self.years]
+        self.load_pseudo = bool(d.get("load_pseudo", True))
         self.pseudo_paths = [os.path.join(d.pseudo_dir, f"chm_{y}.tif") for y in self.years]
         self.chm_path = d.chm_path
         self.ref_paths = {k: [os.path.join(v, f"chm_{y}.tif") for y in self.years] for k, v in (ref_dirs or {}).items()}
@@ -146,7 +151,10 @@ class TimeSeriesPatchDataset(Dataset):
             raw = read_window(self.ls_paths[t], win_in, indexes=[b + 1 for b in self.bands])
             ls_valid.append((raw > 0).all(0))
             imgs.append(self._preprocess(raw))
-            pseudo.append(read_window(self.pseudo_paths[t], win_out, indexes=1))
+            if self.load_pseudo:
+                pseudo.append(read_window(self.pseudo_paths[t], win_out, indexes=1))
+            else:
+                pseudo.append(np.full((int(win_out.height), int(win_out.width)), np.nan, np.float32))
         chm = read_window(self.chm_path, win_out, indexes=1)
         ls_valid = np.stack(ls_valid)
         pseudo = np.stack(pseudo).astype(np.float32)

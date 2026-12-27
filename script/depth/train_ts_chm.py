@@ -154,8 +154,11 @@ def ts_losses(h5, batch, anchor, lc):
         if ok:
             per_year.append(l)
     l_pseudo = torch.stack(per_year).mean() if per_year else h5.sum() * 0.0
-    drop = F.relu(h5[:, :-1] - h5[:, 1:])
-    l_drop = torch.log1p(drop / float(lc.drop_c)).mean()
+    if T > 1:
+        drop = F.relu(h5[:, :-1] - h5[:, 1:])
+        l_drop = torch.log1p(drop / float(lc.drop_c)).mean()
+    else:  # single year: no year-to-year drop (the mean of an empty tensor would be NaN)
+        l_drop = h5.sum() * 0.0
     total = w_lidar * l_lidar + float(lc.pseudo_weight) * l_pseudo + float(lc.drop_lambda) * l_drop
     return total, {"loss_lidar": l_lidar, "loss_pseudo": l_pseudo, "loss_drop": l_drop}
 
@@ -163,6 +166,17 @@ def ts_losses(h5, batch, anchor, lc):
 # -------------------------------------------------------------------------
 # Temporal monitoring metrics
 # -------------------------------------------------------------------------
+
+# trainer.bf16 (default false): bf16 autocast for the time-series model's
+# forward, in training and validation (2026-12-25, single RTX 5090: ~2.7x
+# faster, 360 px peak 21 -> 14 GiB). Weights, optimizer and losses stay fp32
+# (h5 is cast back with .float()); the ub12 reference is always fp32.
+BF16 = False
+
+
+def _amp():
+    return torch.autocast("cuda", dtype=torch.bfloat16, enabled=BF16)
+
 
 SPIKE_KEYS = ("sp_a_abs", "sp_a_n", "sp_o_abs", "sp_o_n", "sp_a_mid", "sp_a_mid_n", "sp_a_tall", "sp_a_tall_n")
 STAT_KEYS = ("n_px", "abs_step", "n_steps", "rise", "persist", "sig") + SPIKE_KEYS
@@ -271,12 +285,45 @@ def make_vis_figure(samples, years, vmax):
     return fig
 
 
+# Pixel-level anchor-year bias (prediction - label, m) per label height bin
+# (2026-12-25): ub12 and TSD compress tall canopy (7,54: label 30-33 m ->
+# ub12 22.6 / TSD 24.4 m, 36-40 m -> 23.7 / 25.5 m; no prediction above
+# 31.5 m), smoothly from ~22 m up, not a hard clamp. The p75 patch groups of
+# compute_metrics_by_range cannot show this; these bins can.
+TALL_BINS = ((20.0, 25.0), (25.0, 30.0), (30.0, 35.0), (35.0, 1e9))
+
+
+def tall_bias(P, gt_all):
+    out = {}
+    preds = {"": torch.cat(P["pred"])}
+    if P["teacher_a"]:
+        preds["teacher_"] = torch.cat(P["teacher_a"])
+    if P["ub12"]:
+        preds["ub12_"] = torch.cat(P["ub12"])
+    for lo, hi in TALL_BINS:
+        k = (gt_all >= lo) & (gt_all < hi)
+        tag = f"gt{int(lo)}-{int(hi)}" if hi < 1e8 else f"gt{int(lo)}+"
+        out[f"n_px_{tag}"] = float(k.sum())
+        if k.sum() == 0:
+            continue
+        for n, p in preds.items():
+            out[f"{n}bias_{tag}"] = float((p[k] - gt_all[k]).mean())
+    for n, p in preds.items():
+        out[f"{n}pred_p999"] = float(np.percentile(p.float().numpy(), 99.9))
+    out["gt_p999"] = float(np.percentile(gt_all.float().numpy(), 99.9))
+    return out
+
+
 @torch.no_grad()
 def validate(model, dataset, device, anchor, g_max, years, ub12=None, val_offset=0, full=False,
              n_vis=4, global_rank=0, world_size=1, is_distributed=False, range_edges=None, flat_stride=3,
              vmax=30.0, group=None, loss_cfg=None, stable_thresh=3.0, stable_back=4):
     raw = _raw(model)
     raw.eval()
+    # Without teacher rasters (dataset.load_pseudo false) there are no teacher_*,
+    # *_stable, pseudo_* or temporal metrics; with one year no temporal metrics.
+    with_teacher = bool(getattr(dataset, "load_pseudo", True))
+    temporal_metrics = with_teacher and len(years) > 1
     n_total = len(dataset)
     if full:
         indices = list(range(n_total))
@@ -297,7 +344,9 @@ def validate(model, dataset, device, anchor, g_max, years, ub12=None, val_offset
     for batch in tqdm(loader, desc="Validation", leave=False, disable=(global_rank != 0)):
         batch = {k: v.squeeze(0).to(device) for k, v in batch.items()}
         x01 = (batch["image"] + 1) / 2
-        h5 = raw(x01, batch["ls_valid"])["h5"].float()
+        with _amp():
+            h5 = raw(x01, batch["ls_valid"])["h5"]
+        h5 = h5.float()
         if loss_cfg is not None:
             tot, parts = ts_losses(h5, batch, anchor, loss_cfg)
             for k, v in (("loss", tot), *parts.items()):
@@ -308,13 +357,15 @@ def validate(model, dataset, device, anchor, g_max, years, ub12=None, val_offset
         teacher = batch["pseudo"][0].cpu()
         pv = batch["pseudo_valid"][0].cpu()
         bma = batch["ref_bma"][0].cpu() if "ref_bma" in batch else None
-        P["pred"].append(h5[anchor][gv]); P["gt"].append(gt[gv]); P["teacher_a"].append(teacher[anchor][gv])
-        lo = max(0, anchor - stable_back)
-        st = gv & pv[lo:].all(0) & ((teacher[lo:] - teacher[anchor]).abs().amax(0) < stable_thresh)
-        P["pred_s"].append(h5[anchor][st]); P["gt_s"].append(gt[st]); P["teacher_s"].append(teacher[anchor][st])
-        ma = pv[anchor]
-        pse["a"][0] += float(((h5[anchor] - teacher[anchor]) ** 2)[ma].sum())
-        pse["a"][1] += float(ma.sum())
+        P["pred"].append(h5[anchor][gv]); P["gt"].append(gt[gv])
+        if with_teacher:
+            P["teacher_a"].append(teacher[anchor][gv])
+            lo = max(0, anchor - stable_back)
+            st = gv & pv[lo:].all(0) & ((teacher[lo:] - teacher[anchor]).abs().amax(0) < stable_thresh)
+            P["pred_s"].append(h5[anchor][st]); P["gt_s"].append(gt[st]); P["teacher_s"].append(teacher[anchor][st])
+            ma = pv[anchor]
+            pse["a"][0] += float(((h5[anchor] - teacher[anchor]) ** 2)[ma].sum())
+            pse["a"][1] += float(ma.sum())
         if bma is not None:
             P["bma_a"].append(bma[anchor][gv])
         if ub12 is not None:
@@ -327,7 +378,7 @@ def validate(model, dataset, device, anchor, g_max, years, ub12=None, val_offset
         tmask = pv.all(0)
         others = [t for t in range(len(years)) if t != anchor]
         for name, h in (("", h5), ("bma_", bma)):
-            if h is None:
+            if h is None or not temporal_metrics:
                 continue
             m = pv[others] & torch.isfinite(h[others])
             pse[name][0] += float(((h[others] - teacher[others]) ** 2)[m].sum())
@@ -337,7 +388,7 @@ def validate(model, dataset, device, anchor, g_max, years, ub12=None, val_offset
             pse[name + "d"][0] += float((dd ** 2)[md].sum())
             pse[name + "d"][1] += float(md.sum())
         for name, h, ref in (("", h5, teacher), ("teacher_", teacher, None), ("bma_", bma, teacher)):
-            if h is None:
+            if h is None or not temporal_metrics:
                 continue
             mm = tmask & torch.isfinite(h).all(0)
             s, r = temporal_sums(h, mm, g_max, ref, flat_stride, anchor)
@@ -347,7 +398,8 @@ def validate(model, dataset, device, anchor, g_max, years, ub12=None, val_offset
         if len(vis) < n_vis:
             vis.append({"rgb": _vis_rgb(batch["image"][0, anchor]), "gt": gt.numpy(), "pred_a": h5[anchor].numpy(),
                         "pred_first": h5[0].numpy(), "pred_last": h5[-1].numpy(),
-                        "traj_pred": h5.mean((1, 2)).numpy(), "traj_teacher": teacher.mean((1, 2)).numpy(),
+                        "traj_pred": h5.mean((1, 2)).numpy(),
+                        "traj_teacher": teacher.mean((1, 2)).numpy() if with_teacher else None,
                         "traj_bma": None if bma is None else bma.mean((1, 2)).numpy()})
     model.train()
 
@@ -372,12 +424,13 @@ def validate(model, dataset, device, anchor, g_max, years, ub12=None, val_offset
 
     gt_all = torch.cat(P["gt"])
     metrics = compute_metrics(torch.cat(P["pred"]), gt_all)
-    metrics.update({f"teacher_{k}": v for k, v in compute_metrics(torch.cat(P["teacher_a"]), gt_all).items()})
+    if P["teacher_a"]:
+        metrics.update({f"teacher_{k}": v for k, v in compute_metrics(torch.cat(P["teacher_a"]), gt_all).items()})
     if P["bma_a"]:
         metrics.update({f"bma_{k}": v for k, v in compute_metrics(torch.cat(P["bma_a"]), gt_all).items()})
     if P["ub12"]:
         metrics.update({f"ub12_{k}": v for k, v in compute_metrics(torch.cat(P["ub12"]), gt_all).items()})
-    gt_s = torch.cat(P["gt_s"])
+    gt_s = torch.cat(P["gt_s"]) if P["gt_s"] else torch.zeros(0)
     if gt_s.numel() > 1:
         metrics["stable_frac"] = gt_s.numel() / max(gt_all.numel(), 1)
         metrics.update({f"{k}_stable": v for k, v in compute_metrics(torch.cat(P["pred_s"]), gt_s).items()})
@@ -396,6 +449,7 @@ def validate(model, dataset, device, anchor, g_max, years, ub12=None, val_offset
             metrics.update(finish_temporal(sums[n], ratios.get(n), n))
     if range_edges is not None:
         metrics.update(compute_metrics_by_range(P["pred"], P["gt"], P["group"], range_edges))
+    metrics.update(tall_bias(P, gt_all))
     fig = make_vis_figure(vis, years, vmax) if vis else None
     return metrics, fig
 
@@ -488,6 +542,8 @@ def main():
         if is_main:
             os.makedirs(out_dir_run, exist_ok=False)
     out_dir_ckpt = os.path.join(out_dir_run, "checkpoint")
+    global BF16
+    BF16 = bool(cfg.trainer.get("bf16", False))
 
     if is_main:
         os.makedirs(out_dir_ckpt, exist_ok=True)
@@ -575,11 +631,14 @@ def main():
         k = int(d.out_per_ls)
         for P in sorted({int(s) for s in d.patch_sizes}):
             x = torch.rand(bs, len(years), 3, P // k, P // k, device=device)
-            model_raw(x)["h5"].mean().backward()
+            with _amp():
+                h = model_raw(x)["h5"]
+            h.float().mean().backward()
             model_raw.zero_grad(set_to_none=True)
             with torch.no_grad():
                 model_raw.eval()
-                model_raw(x[:1])
+                with _amp():
+                    model_raw(x[:1])
                 if ub12 is not None:
                     ub12(x[:1, anchor], target_size=(4 * (P // k), 4 * (P // k)))
                 model_raw.train()
@@ -689,8 +748,9 @@ def main():
             batch = {k: v.squeeze(0).to(device, non_blocking=True) for k, v in batch.items()}
             last = micro == accum - 1
             with _maybe_no_sync(model, is_distributed and not last):
-                out = model((batch["image"] + 1) / 2, batch["ls_valid"])
-                loss, parts = ts_losses(out["h5"], batch, anchor, cfg.loss)
+                with _amp():
+                    out = model((batch["image"] + 1) / 2, batch["ls_valid"])
+                loss, parts = ts_losses(out["h5"].float(), batch, anchor, cfg.loss)
                 (loss / accum).backward()
             if not last:
                 micro += 1
@@ -708,8 +768,9 @@ def main():
                 lr_cur = optimizer.param_groups[0]["lr"]
                 mem = torch.cuda.max_memory_allocated(device) / 2 ** 30
                 a_abs = out["a"].detach().abs()
+                a_mean, a_max = (a_abs.mean().item(), a_abs.max().item()) if a_abs.numel() else (0.0, 0.0)
                 log = {"train/loss": loss.item(), "lr": lr_cur, "train/grad_norm": float(gnorm),
-                       "train/a_absmean": a_abs.mean().item(), "train/a_absmax": a_abs.max().item(),
+                       "train/a_absmean": a_mean, "train/a_absmax": a_max,
                        **{f"lr/{g['name']}": g["lr"] for g in optimizer.param_groups},
                        **{f"train/{k}": v.item() for k, v in parts.items()}}
                 logging.info(f"[step {step}] " + " ".join(f"{k}={v:.5f}" for k, v in log.items())

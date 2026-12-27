@@ -1,0 +1,31 @@
+# sy_chm-7-55-newlabel-local: single-year model (2026-12-25). ub12 fine-tuned on
+# the corrected 7,55 label (2023) only, on the local RTX 5090. Plan agreed with
+# the user: no time series for now. Train the single-year model in the training
+# area, then test the three feasibility hypotheses in Denmark (bias / probe vs
+# ceiling / re-expression; see dataset_time/gca_feasibility/dk_pilot).
+#
+# = ts_chm-7-55-newlabel-local (data, split, grid, bf16, 400 steps x 128
+# samples, LR) with the SingleYearCHM control of train_ts_chm.py: the model
+# predicts 2023 from the 2023 Landsat alone. Loss = L_lidar only.
+# years: [2023] and dataset.load_pseudo false: only the 2023 Landsat window is
+# read, no teacher rasters, so no dependence on the teacher inference. Metrics
+# = r2/rmse/mae, per-range, tall_bias, and the ub12_* reference (ub12 run on the
+# same patches); no teacher_*/temporal metrics.
+#
+# Train: python script/depth/train_ts_chm.py --config config/sy_chm-7-55-newlabel-local.yaml \
+#          --output_dir /mnt/data/Marigold_output --run_name sy_chm-7-55-newlabel
+
+base_config:
+- config/ts_chm-7-55-newlabel-local.yaml
+
+dataset:
+  years: [2023]
+  load_pseudo: False
+
+model:
+  temporal: False
+
+loss:
+  pseudo_mode: abs
+  pseudo_weight: 0.0
+  drop_lambda: 0.0
