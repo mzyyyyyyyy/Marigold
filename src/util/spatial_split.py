@@ -49,13 +49,22 @@ def assign_blocks(
     train_split: float,
     val_split: float,
     seed: int,
+    per_tile_seed: bool = False,
 ) -> Dict[Tuple[str, int, int], str]:
     """Random per-tile assignment of whole blocks to train/val/test. The test
-    fraction is the remainder 1 - train_split - val_split."""
+    fraction is the remainder 1 - train_split - val_split.
+
+    per_tile_seed=False (default, the nd / nd2 / 7,55 splits): one rng shared by
+    all tiles in sorted order, so a tile's assignment depends on which other
+    tiles are in the set. True: each tile gets its own rng seeded by
+    "<seed>:<tile_id>" (str seeds are hashed with sha512, so stable across runs
+    and PYTHONHASHSEED), so a tile keeps the same blocks when tiles are added
+    or removed (e.g. 6-tile pilot -> 100 tiles)."""
     assert train_split > 0 and val_split > 0 and train_split + val_split < 1
-    rng = random.Random(seed)
+    shared_rng = random.Random(seed)
     block_split = {}
     for tile in sorted(blocks_by_tile):
+        rng = random.Random(f"{seed}:{tile}") if per_tile_seed else shared_rng
         blocks = sorted(blocks_by_tile[tile])
         rng.shuffle(blocks)
         n = len(blocks)
@@ -89,6 +98,7 @@ def build_split(
     margin: int,
     eval_patch: int,
     make_eval_patch: Callable[[dict, int, int], Optional[dict]],
+    per_tile_seed: bool = False,
 ) -> Tuple[Dict[str, List[dict]], dict]:
     """
     pool: the old patch-coordinate list. Supplies the train patches, the tile
@@ -121,7 +131,7 @@ def build_split(
         tile: [(by, bx) for by in range(-(-ey // block_size)) for bx in range(-(-ex // block_size))]
         for tile, (ey, ex) in extent.items()
     }
-    block_split = assign_blocks(blocks_by_tile, train_split, val_split, seed)
+    block_split = assign_blocks(blocks_by_tile, train_split, val_split, seed, per_tile_seed)
 
     out = {s: [] for s in SPLITS}
     n_rejected_eval = 0
@@ -142,6 +152,7 @@ def build_split(
 
     info = {
         "block_size": block_size, "margin": margin, "eval_patch": eval_patch, "seed": seed,
+        "per_tile_seed": per_tile_seed,
         "train_split": train_split, "val_split": val_split,
         "n_pool_patches": len(pool),
         "n_pool_dropped_crossing_block_border": n_dropped,

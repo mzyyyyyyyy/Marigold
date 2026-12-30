@@ -111,6 +111,7 @@ def main():
         margin=int(d.block_margin),
         eval_patch=int(d.eval_patch),
         make_eval_patch=make_eval_patch,
+        per_tile_seed=bool(d.get("split_per_tile_seed", False)),
     )
     info["pool_coord_path"] = d.pool_coord_path
     info["target_range_edges"] = edges

@@ -253,7 +253,8 @@ def stage_split(d, force):
 
     splits, info = build_split(pool, train_split=float(d.train_split), val_split=float(d.val_split),
                                seed=int(d.split_seed), block_size=int(d.block_size), margin=int(d.block_margin),
-                               eval_patch=P, make_eval_patch=make_eval_patch)
+                               eval_patch=P, make_eval_patch=make_eval_patch,
+                               per_tile_seed=bool(d.get("split_per_tile_seed", False)))
     for s in SPLITS:
         for p in splits[s]:
             assert p["output_crop_y"] % k == 0 and p["output_crop_x"] % k == 0
